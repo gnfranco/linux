@@ -15,6 +15,7 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/string.h>
 
 #include "esp32s31-wifi-clock-lease.h"
 
@@ -66,9 +67,144 @@ struct s31_icg_bench {
 	int irq[2];
 	bool granted;
 	u32 active_code;
+	struct regmap *lp_aon;
+	void __iomem *lp_peri, *adc;
+	u32 sar_clk, sar_date, sar_words[10];
 };
 
 static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
+
+/*
+ * Read-only observation of the shared ADC/PWDET controller.
+ * LP force and clock configuration are prerequisites, not idle proof.
+ */
+#define S31_PMU_LPPERIPH	0x138
+#define S31_LP_ADC_CTRL		0x020
+#define S31_LP_ADC_CLK_EN	BIT(30)
+#define S31_LP_ADC_RST		BIT(31)
+#define S31_ADC_DATE		0x3fc
+#define S31_ADC_DATE_ID		0x02508220
+#define S31_ADC_SAR_FORCE	GENMASK(27, 26)
+#define S31_ADC_CONTINUOUS	BIT(25)
+
+static int s31_sar_read(struct device *dev, struct s31_icg_bench *b,
+			const char *phase, bool save)
+{
+	static const unsigned int offsets[] = {
+		0x00, 0x04, 0x08, 0x60, 0x64, 0x68, 0x74, 0x78, 0x40, 0x44
+	};
+	u32 values[ARRAY_SIZE(offsets)];
+	unsigned int clk, reset, date;
+	int i, ret;
+
+	if (!b->adc)
+		return 0;
+
+	if (readl(b->pmu + S31_PMU_LPPERIPH) != S31_PMU_FORCE_ON ||
+	    (readl(b->lp_peri + 0x3fc) & GENMASK(30, 0)) != 0x02509110)
+		return -EAGAIN;
+	ret = regmap_read(b->lp_aon, 0x18, &reset);
+	if (ret)
+		return ret;
+	clk = readl(b->lp_peri + S31_LP_ADC_CTRL);
+	if ((clk & (S31_LP_ADC_CLK_EN | S31_LP_ADC_RST)) !=
+	    S31_LP_ADC_CLK_EN || reset & BIT(31))
+		return -EAGAIN;
+
+	date = readl(b->adc + S31_ADC_DATE);
+	if ((date & GENMASK(30, 0)) != S31_ADC_DATE_ID)
+		return -EIO;
+	for (i = 0; i < ARRAY_SIZE(offsets); i++)
+		values[i] = readl(b->adc + offsets[i]);
+	for (i = 0; i < ARRAY_SIZE(offsets); i++)
+		if (values[i] != readl(b->adc + offsets[i]))
+			return -EAGAIN;
+	ret = regmap_read(b->lp_aon, 0x18, &reset);
+	if (ret)
+		return ret;
+	if (reset & BIT(31) || clk != readl(b->lp_peri + S31_LP_ADC_CTRL) ||
+	    date != readl(b->adc + S31_ADC_DATE) ||
+	    readl(b->pmu + S31_PMU_LPPERIPH) != S31_PMU_FORCE_ON)
+		return -EAGAIN;
+	dev_info(dev, "modem-sar %s lp=%08x date=%08x ctrl0=%08x ctrl1=%08x ctrl2=%08x\n",
+		 phase, clk, date, values[0], values[1], values[2]);
+	dev_info(dev, "modem-sar %s thres=%08x int=%08x raw=%08x dma=%08x ref=%08x data=%08x/%08x\n",
+		 phase, values[3], values[4], values[5], values[6],
+		 values[7], values[8], values[9]);
+
+	if (save) {
+		b->sar_clk = clk;
+		b->sar_date = date;
+		memcpy(b->sar_words, values, sizeof(values));
+	} else if (clk != b->sar_clk || date != b->sar_date ||
+		   memcmp(b->sar_words, values, sizeof(values))) {
+		return -EAGAIN;
+	}
+	dev_info(dev, "modem-sar-policy %s force=%u/%u cont=%u/%u timer=%u dma=%u\n",
+		 phase, (unsigned int)((values[0] & S31_ADC_SAR_FORCE) >> 26),
+		 (unsigned int)((values[1] & S31_ADC_SAR_FORCE) >> 26),
+		 !!(values[0] & S31_ADC_CONTINUOUS),
+		 !!(values[1] & S31_ADC_CONTINUOUS),
+		 !!(values[2] & BIT(24)), !!(values[6] & BIT(31)));
+	return 0;
+}
+
+static int s31_sar_prepare(struct platform_device *pdev, struct s31_icg_bench *b)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np;
+	struct resource res;
+	unsigned int aon_date, reset, clk;
+	u32 force, lp_date;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "esp,modem-sar-snapshot"))
+		return 0;
+
+	np = of_parse_phandle(dev->of_node, "esp,modem-lp-aon-clkrst", 0);
+	if (!np)
+		return -EINVAL;
+	if (!of_device_is_compatible(np, "esp,esp32s31-lp-aon-clkrst") ||
+	    of_address_to_resource(np, 0, &res) ||
+	    res.start != 0x20701000 || resource_size(&res) < 0x400) {
+		of_node_put(np);
+		return -EINVAL;
+	}
+	b->lp_aon = syscon_node_to_regmap(np);
+	of_node_put(np);
+	if (IS_ERR(b->lp_aon))
+		return PTR_ERR(b->lp_aon);
+
+	force = readl(b->pmu + S31_PMU_LPPERIPH);
+	ret = regmap_read(b->lp_aon, 0x3fc, &aon_date);
+	if (ret)
+		return ret;
+	ret = regmap_read(b->lp_aon, 0x18, &reset);
+	if (ret)
+		return ret;
+	dev_info(dev, "modem-sar-lp force=%08x aon_date=%08x reset=%08x\n",
+		 force, aon_date, reset);
+	if (force != S31_PMU_FORCE_ON ||
+	    (aon_date & GENMASK(30, 0)) != 0x02507300 || reset & BIT(31))
+		return -EAGAIN;
+
+	b->lp_peri = esp32s31_wifi_map_snapshot(pdev, "lp-peri-clkrst",
+					       0x20710000, 0x400);
+	if (IS_ERR(b->lp_peri))
+		return PTR_ERR(b->lp_peri);
+	lp_date = readl(b->lp_peri + 0x3fc);
+	clk = readl(b->lp_peri + S31_LP_ADC_CTRL);
+	dev_info(dev, "modem-sar-clock lp_date=%08x adc_ctrl=%08x\n",
+		 lp_date, clk);
+	if ((lp_date & GENMASK(30, 0)) != 0x02509110 ||
+	    (clk & (S31_LP_ADC_CLK_EN | S31_LP_ADC_RST)) != S31_LP_ADC_CLK_EN)
+		return -EAGAIN;
+
+	b->adc = esp32s31_wifi_map_snapshot(pdev, "adc", 0x20815000, 0x400);
+	if (IS_ERR(b->adc))
+		return PTR_ERR(b->adc);
+	return s31_sar_read(dev, b, "baseline", true);
+}
 
 static bool s31_icg_bench_base_policy_conf(struct s31_icg_bench *b,
 					   unsigned int expected)
@@ -284,6 +420,9 @@ static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
 		}
 		dev_info(dev, "modem-gates-held clk1=%08x\n", held);
 	}
+
+	if (!ret)
+		ret = s31_sar_read(dev, b, "bb-held", false);
 
 	while (attempted) {
 		mask = stages[--attempted];
@@ -546,6 +685,10 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 		goto out;
 	}
 
+	ret = s31_sar_prepare(pdev, &b);
+	if (ret)
+		goto out;
+
 	b.granted = true;
 	ret = s31_icg_acquire(&lease, &io, &b, baseline, req, ARRAY_SIZE(req));
 	if (ret)
@@ -582,6 +725,7 @@ check_fault:
 			ret = -EIO;
 		} else {
 			dev_info(dev, "modem-icg-restored sys=00000000 lp=00000000\n");
+			ret = s31_sar_read(dev, &b, "restored", false);
 		}
 	}
 	b.granted = false;
@@ -674,6 +818,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-sar-snapshot") &&
+	    !of_property_present(dev->of_node, "esp,modem-bb-bench"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-bb-bench") &&
 	    !of_property_present(dev->of_node, "esp,modem-gate-bench"))
