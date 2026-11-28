@@ -66,7 +66,8 @@ struct s31_icg_bench {
 	void __iomem *pmu;
 	int irq[2];
 	bool granted;
-	u32 active_code;
+	u32 active_code, sys_bits;
+	unsigned int sar_checks;
 	struct regmap *lp_aon;
 	void __iomem *lp_peri, *adc;
 	u32 sar_clk, sar_date, sar_words[10];
@@ -126,9 +127,11 @@ static int s31_sar_read(struct device *dev, struct s31_icg_bench *b,
 	    date != readl(b->adc + S31_ADC_DATE) ||
 	    readl(b->pmu + S31_PMU_LPPERIPH) != S31_PMU_FORCE_ON)
 		return -EAGAIN;
-	dev_info(dev, "modem-sar %s lp=%08x date=%08x ctrl0=%08x ctrl1=%08x ctrl2=%08x\n",
+	if (save || !strcmp(phase, "restored"))
+		dev_info(dev, "modem-sar %s lp=%08x date=%08x ctrl0=%08x ctrl1=%08x ctrl2=%08x\n",
 		 phase, clk, date, values[0], values[1], values[2]);
-	dev_info(dev, "modem-sar %s thres=%08x int=%08x raw=%08x dma=%08x ref=%08x data=%08x/%08x\n",
+	if (save || !strcmp(phase, "restored"))
+		dev_info(dev, "modem-sar %s thres=%08x int=%08x raw=%08x dma=%08x ref=%08x data=%08x/%08x\n",
 		 phase, values[3], values[4], values[5], values[6],
 		 values[7], values[8], values[9]);
 
@@ -140,7 +143,9 @@ static int s31_sar_read(struct device *dev, struct s31_icg_bench *b,
 		   memcmp(b->sar_words, values, sizeof(values))) {
 		return -EAGAIN;
 	}
-	dev_info(dev, "modem-sar-policy %s force=%u/%u cont=%u/%u timer=%u dma=%u\n",
+	b->sar_checks++;
+	if (save || !strcmp(phase, "restored"))
+		dev_info(dev, "modem-sar-policy %s force=%u/%u cont=%u/%u timer=%u dma=%u\n",
 		 phase, (unsigned int)((values[0] & S31_ADC_SAR_FORCE) >> 26),
 		 (unsigned int)((values[1] & S31_ADC_SAR_FORCE) >> 26),
 		 !!(values[0] & S31_ADC_CONTINUOUS),
@@ -305,8 +310,8 @@ static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
 /* ACTIVE (code 2) must cover both MODEM_APB and WIFI in the held map. */
 static_assert((S31_ICG_SYS_BITS & (BIT(30) | BIT(22))) == (BIT(30) | BIT(22)));
 
-static bool s31_pll_held_policy(struct s31_icg_bench *b, void __iomem *syscon,
-				void __iomem *lpcon)
+static bool s31_pll_held_policy_clk0(struct s31_icg_bench *b, void __iomem *syscon,
+				     void __iomem *lpcon, u32 clk0)
 {
 	return s31_icg_bench_base_policy_conf(b, S31_MODEM_PLL_CONF) &&
 	       readl(b->pmu + S31_PMU_CLK_STATE3) == S31_MODEM_PLL_STATE &&
@@ -316,9 +321,15 @@ static bool s31_pll_held_policy(struct s31_icg_bench *b, void __iomem *syscon,
 	       (S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH) &&
 	       readl(syscon + 0x30) == 0x02508080 &&
 	       readl(lpcon + 0x58) == 0x02508150 &&
-	       readl(syscon + 0x0c) == S31_ICG_SYS_BITS &&
+	       readl(syscon + 0x0c) == b->sys_bits &&
 	       readl(lpcon + 0x20) == S31_ICG_LP_BITS &&
-	       readl(syscon + 0x04) == 0x00201002 && readl(lpcon + 0x18) == 4;
+	       readl(syscon + 0x04) == clk0 && readl(lpcon + 0x18) == 4;
+}
+
+static bool s31_pll_held_policy(struct s31_icg_bench *b, void __iomem *syscon,
+				void __iomem *lpcon)
+{
+	return s31_pll_held_policy_clk0(b, syscon, lpcon, 0x00201002);
 }
 
 static bool s31_gate_policy(struct s31_icg_bench *b, void __iomem *syscon,
@@ -377,6 +388,104 @@ fault:
 }
 
 /*
+ * Shared BT/802.15.4 calibration clocks, not either protocol MAC.
+ * The SDK enables BT APB and security APB together at module level.
+ */
+#define S31_CAL_CLK0_BASE	0x00201002
+#define S31_CAL_CLK1_BASE	0x0038e5ff
+#define S31_CAL_BT_BB		BIT(17)
+#define S31_CAL_BT_APB		BIT(16)
+#define S31_CAL_SEC_APB		BIT(28)
+
+static bool s31_cal_clock_policy(struct s31_icg_bench *b, void __iomem *syscon,
+				 void __iomem *lpcon, u32 target, u32 clk0)
+{
+	unsigned int conf;
+
+	return b->granted && !regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) &&
+	       conf == target && s31_pll_held_policy_clk0(b, syscon, lpcon, clk0) &&
+	       !readl(syscon + S31_MODEM_RST_CONF);
+}
+
+static int s31_cal_clock_bench(struct device *dev, struct s31_icg_bench *b,
+			       void __iomem *syscon, void __iomem *lpcon, u32 target)
+{
+	static const struct {
+		unsigned int offset;
+		u32 mask;
+	} stages[] = {
+		{ 0x14, S31_CAL_BT_BB },
+		{ 0x14, S31_CAL_BT_APB },
+		{ 0x04, S31_CAL_SEC_APB },
+	};
+	u32 held[] = { S31_CAL_CLK0_BASE, S31_CAL_CLK1_BASE };
+	unsigned int attempted = 0, index;
+	u32 mask, word;
+	int ret = 0;
+
+	if (!of_property_present(dev->of_node, "esp,modem-cal-clock-bench"))
+		return 0;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (system_state != SYSTEM_SCHEDULING || !b->adc ||
+	    b->sys_bits != (S31_ICG_SYS_BITS | S31_ICG_CAL_BITS) ||
+	    !s31_cal_clock_policy(b, syscon, lpcon, target, held[0]) ||
+	    readl(syscon + 0x14) != held[1] ||
+	    s31_sar_read(dev, b, "cal-baseline", false))
+		return -EAGAIN;
+
+	while (attempted < ARRAY_SIZE(stages)) {
+		if (!s31_cal_clock_policy(b, syscon, lpcon, target, held[0]) ||
+		    readl(syscon + 0x14) != held[1] ||
+		    s31_sar_read(dev, b, "cal-pre", false))
+			goto fault;
+
+		index = stages[attempted].offset == 0x04 ? 0 : 1;
+		mask = stages[attempted].mask;
+		word = readl(syscon + stages[attempted].offset);
+		if (word != held[index])
+			goto fault;
+		held[index] |= mask;
+		writel(word | mask, syscon + stages[attempted++].offset);
+
+		if (!s31_cal_clock_policy(b, syscon, lpcon, target, held[0]) ||
+		    readl(syscon + 0x14) != held[1] ||
+		    s31_sar_read(dev, b, "cal-held", false))
+			goto fault;
+		dev_info(dev, "modem-cal-held clk0=%08x clk1=%08x\n", held[0], held[1]);
+	}
+
+	while (attempted) {
+		if (!s31_cal_clock_policy(b, syscon, lpcon, target, held[0]) ||
+		    readl(syscon + 0x14) != held[1] ||
+		    s31_sar_read(dev, b, "cal-release", false))
+			goto fault;
+
+		attempted--;
+		index = stages[attempted].offset == 0x04 ? 0 : 1;
+		mask = stages[attempted].mask;
+		word = readl(syscon + stages[attempted].offset);
+		if (word != held[index])
+			goto fault;
+		held[index] &= ~mask;
+		writel(word & ~mask, syscon + stages[attempted].offset);
+
+		if (!s31_cal_clock_policy(b, syscon, lpcon, target, held[0]) ||
+		    readl(syscon + 0x14) != held[1] ||
+		    s31_sar_read(dev, b, "cal-restored", false))
+			goto fault;
+		dev_info(dev, "modem-cal-restored clk0=%08x clk1=%08x\n", held[0], held[1]);
+	}
+	return ret;
+
+fault:
+	s31_icg_bench_fault = true;
+	dev_err(dev, "modem-cal-fault: attempted=%u expected=%08x/%08x; retaining prerequisites\n",
+		attempted, held[0], held[1]);
+	return -EIO;
+}
+
+/*
  * Bench only: match the SDK's enable order, without executing PHY or ADC
  * operations. Unlike the SDK, release only the gates added by this test
  * after checking the exact previously observed SAR baseline. This is
@@ -431,6 +540,11 @@ static int s31_wifi_fe_bench(struct device *dev, struct s31_icg_bench *b,
 		}
 		dev_info(dev, "modem-fe-held clk1=%08x\n", held);
 	}
+
+	if (!ret)
+		ret = s31_cal_clock_bench(dev, b, syscon, lpcon, target);
+	if (s31_icg_bench_fault)
+		goto fault;
 
 	while (attempted) {
 		mask = stages[--attempted];
@@ -617,7 +731,7 @@ static int s31_icg_select_bench(struct device *dev, struct s31_icg_bench *b,
 	int ret, restore;
 
 	if (!s31_icg_bench_policy(b) || b->active_code ||
-	    readl(syscon + 0x0c) != S31_ICG_SYS_BITS ||
+	    readl(syscon + 0x0c) != b->sys_bits ||
 	    readl(lpcon + 0x20) != S31_ICG_LP_BITS)
 		return -EAGAIN;
 
@@ -627,7 +741,7 @@ static int s31_icg_select_bench(struct device *dev, struct s31_icg_bench *b,
 		state = readl(b->pmu + S31_PMU_CLK_STATE0);
 		dev_info(dev, "modem-icg-selected cfg=80000000 code=%u switch=%u\n",
 			 (state >> 21) & 3, !!(state & S31_PMU_ICG_SWITCH));
-		if (readl(syscon + 0x0c) != S31_ICG_SYS_BITS ||
+		if (readl(syscon + 0x0c) != b->sys_bits ||
 		    readl(lpcon + 0x20) != S31_ICG_LP_BITS ||
 		    readl(syscon + 0x04) != 0x00201002 ||
 		    readl(syscon + 0x14) || readl(lpcon + 0x18) != 4)
@@ -668,7 +782,7 @@ static int s31_icg_bench_read(void *ctx, unsigned int reg, u32 *value)
 static int s31_icg_bench_update(void *ctx, unsigned int reg, u32 mask, u32 value)
 {
 	struct s31_icg_bench *b = ctx;
-	const u32 allowed[] = { S31_ICG_SYS_BITS, S31_ICG_LP_BITS };
+	const u32 allowed[] = { b->sys_bits, S31_ICG_LP_BITS };
 
 	if (reg >= S31_ICG_COUNT || !mask || mask & ~allowed[reg] ||
 	    value & ~mask)
@@ -719,7 +833,7 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 		.ctx = &b, .owned = s31_icg_bench_owned,
 		.read = s31_icg_bench_read, .update = s31_icg_bench_update,
 	};
-	const struct s31_icg_request req[] = {
+	struct s31_icg_request req[] = {
 		{ S31_ICG_SYSCON, S31_ICG_SYS_BITS },
 		{ S31_ICG_LPCON, S31_ICG_LP_BITS },
 	};
@@ -729,6 +843,11 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	bool select = of_property_present(dev->of_node, "esp,modem-icg-select-bench");
 	bool pll = of_property_present(dev->of_node, "esp,modem-pll-bench");
 	int ret;
+
+	b.sys_bits = S31_ICG_SYS_BITS;
+	if (of_property_present(dev->of_node, "esp,modem-cal-clock-bench"))
+		b.sys_bits |= S31_ICG_CAL_BITS;
+	req[0].bits = b.sys_bits;
 
 	if (pll && !select)
 		return -EINVAL;
@@ -784,7 +903,7 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	ret = s31_icg_bench_read(&b, S31_ICG_SYSCON, &sys);
 	if (!ret)
 		ret = s31_icg_bench_read(&b, S31_ICG_LPCON, &lp);
-	if (!ret && (sys != S31_ICG_SYS_BITS || lp != S31_ICG_LP_BITS))
+	if (!ret && (sys != b.sys_bits || lp != S31_ICG_LP_BITS))
 		ret = -EIO;
 	if (!ret)
 		dev_info(dev, "modem-icg-held sys=%08x lp=%08x\n", sys, lp);
@@ -813,6 +932,8 @@ check_fault:
 		} else {
 			dev_info(dev, "modem-icg-restored sys=00000000 lp=00000000\n");
 			ret = s31_sar_read(dev, &b, "restored", false);
+			if (!ret && b.adc)
+				dev_info(dev, "modem-sar-checks=%u\n", b.sar_checks);
 		}
 	}
 	b.granted = false;
@@ -905,6 +1026,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-cal-clock-bench") &&
+	    !of_property_present(dev->of_node, "esp,modem-fe-bench"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-fe-bench") &&
 	    !of_property_present(dev->of_node, "esp,modem-sar-snapshot"))

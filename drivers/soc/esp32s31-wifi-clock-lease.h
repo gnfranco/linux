@@ -22,6 +22,8 @@ enum s31_icg_reg {
 /* MODEM_APB, MODEM_PERI, WIFI, FE. BT and ZB maps are outside this lease. */
 #define S31_ICG_SYS_BITS ((S31_ICG_ACTIVE_MODEM << 28) | (S31_ICG_ACTIVE << 24) | \
 			  (S31_ICG_ACTIVE_MODEM << 20) | (S31_ICG_ACTIVE_MODEM << 12))
+/* BT and ZB ACTIVE maps, only for the calibration clock experiment. */
+#define S31_ICG_CAL_BITS ((S31_ICG_ACTIVE << 16) | (S31_ICG_ACTIVE << 8))
 /* LP_APB, I2C_MST, COEX, WIFIPWR. These are state maps, including I2C_MST. */
 #define S31_ICG_LP_BITS ((S31_ICG_ACTIVE_MODEM << 28) | (S31_ICG_ACTIVE_MODEM << 24) | \
 			 (S31_ICG_ACTIVE_MODEM << 20) | (S31_ICG_ACTIVE_MODEM << 16))
@@ -113,7 +115,7 @@ s31_icg_acquire(struct s31_icg_lease *l, const struct s31_icg_io *io,
 		const void *owner, const __u32 expected[S31_ICG_COUNT],
 		const struct s31_icg_request *req, unsigned int count)
 {
-	const __u32 allowed[] = { S31_ICG_SYS_BITS, S31_ICG_LP_BITS };
+	const __u32 allowed[] = { S31_ICG_SYS_BITS | S31_ICG_CAL_BITS, S31_ICG_LP_BITS };
 	__u32 want[S31_ICG_COUNT] = { 0 }, value, delta;
 	unsigned int i, reg;
 	int err;
