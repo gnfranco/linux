@@ -377,6 +377,89 @@ fault:
 }
 
 /*
+ * Bench only: match the SDK's enable order, without executing PHY or ADC
+ * operations. Unlike the SDK, release only the gates added by this test
+ * after checking the exact previously observed SAR baseline. This is
+ * not the shutdown contract for a running PHY.
+ */
+static int s31_wifi_fe_bench(struct device *dev, struct s31_icg_bench *b,
+			     void __iomem *syscon, void __iomem *lpcon, u32 target)
+{
+	static const u32 stages[] = {
+		BIT(15), BIT(13), BIT(14), BIT(21), BIT(19), BIT(20)
+	};
+	static const u32 sar_baseline[] = {
+		0x0003c000, 0x0003c000, 0x0000a000, 0, 0,
+		0, 0x000000ff, 0, 0, 0
+	};
+	void __iomem *reg = syscon + S31_MODEM_CLK_CONF1;
+	const u32 bb = 0x5ff;
+	u32 held = bb, word, mask;
+	unsigned int attempted = 0;
+	int ret = 0;
+
+	if (!of_property_present(dev->of_node, "esp,modem-fe-bench"))
+		return 0;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (system_state != SYSTEM_SCHEDULING || IS_ENABLED(CONFIG_IIO) ||
+	    !b->adc || b->sar_clk != 0x40000004 || b->sar_date != S31_ADC_DATE_ID ||
+	    memcmp(b->sar_words, sar_baseline, sizeof(sar_baseline)) ||
+	    !s31_gate_policy(b, syscon, lpcon, target) ||
+	    readl(syscon + S31_MODEM_RST_CONF) || readl(reg) != bb)
+		return -EAGAIN;
+
+	while (attempted < ARRAY_SIZE(stages)) {
+		if (!s31_gate_policy(b, syscon, lpcon, target) ||
+		    readl(syscon + S31_MODEM_RST_CONF) || readl(reg) != held ||
+		    s31_sar_read(dev, b, "fe-pre", false))
+			goto fault;
+
+		mask = stages[attempted++];
+		word = readl(reg);
+		if (word != held)
+			goto fault;
+		held |= mask;
+		writel(word | mask, reg);
+		if (!s31_gate_policy(b, syscon, lpcon, target) ||
+		    readl(syscon + S31_MODEM_RST_CONF) ||
+		    s31_sar_read(dev, b, "fe-held", false))
+			goto fault;
+		if (readl(reg) != held) {
+			ret = -EIO;
+			break;
+		}
+		dev_info(dev, "modem-fe-held clk1=%08x\n", held);
+	}
+
+	while (attempted) {
+		mask = stages[--attempted];
+		if (!s31_gate_policy(b, syscon, lpcon, target) ||
+		    readl(syscon + S31_MODEM_RST_CONF) ||
+		    s31_sar_read(dev, b, "fe-release", false))
+			goto fault;
+		word = readl(reg);
+		held &= ~mask;
+		if ((word & ~mask) != held)
+			goto fault;
+		writel(word & ~mask, reg);
+		if (readl(reg) != held ||
+		    !s31_gate_policy(b, syscon, lpcon, target) ||
+		    readl(syscon + S31_MODEM_RST_CONF) ||
+		    s31_sar_read(dev, b, "fe-restored", false))
+			goto fault;
+		dev_info(dev, "modem-fe-restored clk1=%08x\n", held);
+	}
+	return ret;
+
+fault:
+	s31_icg_bench_fault = true;
+	dev_err(dev, "modem-fe-fault: attempted=%u expected=%08x; retaining prerequisites\n",
+		attempted, held);
+	return -EIO;
+}
+
+/*
  * Gate readback only, with an optional BB reset before the main group.
  * The SDK has no symmetric disable for ADC/common or private FE.
  */
@@ -423,6 +506,10 @@ static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
 
 	if (!ret)
 		ret = s31_sar_read(dev, b, "bb-held", false);
+	if (!ret)
+		ret = s31_wifi_fe_bench(dev, b, syscon, lpcon, target);
+	if (s31_icg_bench_fault)
+		goto fault;
 
 	while (attempted) {
 		mask = stages[--attempted];
@@ -818,6 +905,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-fe-bench") &&
+	    !of_property_present(dev->of_node, "esp,modem-sar-snapshot"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-sar-snapshot") &&
 	    !of_property_present(dev->of_node, "esp,modem-bb-bench"))
