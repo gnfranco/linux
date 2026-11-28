@@ -195,13 +195,61 @@ static bool s31_gate_policy(struct s31_icg_bench *b, void __iomem *syscon,
 }
 
 /*
- * Clock readback only. The SDK pulses BB reset for bring-up and has no
- * symmetric disable for ADC/common or private FE. Leave those paths alone.
+ * The pinned S31 LL asserts and deasserts RST_WIFIBB before enabling
+ * the main BB gate group. This is a real peripheral reset, not a
+ * reversible clock operation. Restrict it to a quiescent boot bench.
+ */
+#define S31_MODEM_RST_CONF	0x10
+#define S31_WIFI_BB_RESET	BIT(8)
+#define S31_WIFI_BB_MAIN	0x17b
+
+static int s31_wifi_bb_reset(struct device *dev, struct s31_icg_bench *b,
+			     void __iomem *syscon, void __iomem *lpcon,
+			     u32 target, u32 gates)
+{
+	void __iomem *reg = syscon + S31_MODEM_RST_CONF;
+	u32 asserted, restored;
+
+	if (!s31_gate_policy(b, syscon, lpcon, target) ||
+	    readl(syscon + S31_MODEM_CLK_CONF1) != gates ||
+	    gates != S31_WIFI_APB || readl(reg))
+		return -EAGAIN;
+
+	/* All other reset bits must remain deasserted. */
+	writel(S31_WIFI_BB_RESET, reg);
+	asserted = readl(reg);
+	/* Always attempt deassertion of our bit, unless unrelated drift. */
+	if (asserted & ~S31_WIFI_BB_RESET)
+		goto fault;
+	writel(0, reg);
+	restored = readl(reg);
+	if (restored || !s31_gate_policy(b, syscon, lpcon, target) ||
+	    readl(syscon + S31_MODEM_CLK_CONF1) != gates)
+		goto fault;
+
+	if (asserted != S31_WIFI_BB_RESET)
+		return -EIO;
+
+	dev_info(dev, "modem-bb-reset asserted=%08x restored=%08x\n",
+		 asserted, restored);
+	return 0;
+
+fault:
+	s31_icg_bench_fault = true;
+	dev_err(dev, "modem-bb-reset-fault: retaining prerequisites\n");
+	return -EIO;
+}
+
+/*
+ * Gate readback only, with an optional BB reset before the main group.
+ * The SDK has no symmetric disable for ADC/common or private FE.
  */
 static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
 			       void __iomem *syscon, void __iomem *lpcon, u32 target)
 {
-	static const u32 stages[] = { S31_WIFI_APB, S31_WIFI_BB44, S31_WIFI_BB80X1 };
+	const u32 stages[] = { S31_WIFI_APB, S31_WIFI_BB_MAIN,
+			       S31_WIFI_BB44, S31_WIFI_BB80X1 };
+	bool bb = of_property_present(dev->of_node, "esp,modem-bb-bench");
 	void __iomem *reg = syscon + S31_MODEM_CLK_CONF1;
 	unsigned int attempted = 0;
 	u32 held = 0, word, mask;
@@ -212,13 +260,25 @@ static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
 		if (!s31_gate_policy(b, syscon, lpcon, target))
 			goto fault;
 		word = readl(reg);
-		if (word != held)
+		if (word != held || (bb && readl(syscon + S31_MODEM_RST_CONF)))
 			goto fault;
 
 		mask = stages[attempted++];
+		if (mask == S31_WIFI_BB_MAIN) {
+			if (!bb)
+				continue;
+			ret = s31_wifi_bb_reset(dev, b, syscon, lpcon, target, held);
+			if (ret) {
+				attempted--;
+				if (s31_icg_bench_fault)
+					goto fault;
+				break;
+			}
+		}
 		held |= mask;
 		writel(word | mask, reg);
-		if (readl(reg) != held || !s31_gate_policy(b, syscon, lpcon, target)) {
+		if (readl(reg) != held || (bb && readl(syscon + S31_MODEM_RST_CONF)) ||
+		    !s31_gate_policy(b, syscon, lpcon, target)) {
 			ret = -EIO;
 			break;
 		}
@@ -227,7 +287,10 @@ static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
 
 	while (attempted) {
 		mask = stages[--attempted];
-		if (!s31_gate_policy(b, syscon, lpcon, target))
+		if (!bb && mask == S31_WIFI_BB_MAIN)
+			continue;
+		if (!s31_gate_policy(b, syscon, lpcon, target) ||
+		    (bb && readl(syscon + S31_MODEM_RST_CONF)))
 			goto fault;
 
 		/* A partial update may have set any subset of this stage. */
@@ -236,7 +299,8 @@ static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
 		if ((word & ~mask) != held)
 			goto fault;
 		writel(word & ~mask, reg);
-		if (readl(reg) != held || !s31_gate_policy(b, syscon, lpcon, target))
+		if (readl(reg) != held || (bb && readl(syscon + S31_MODEM_RST_CONF)) ||
+		    !s31_gate_policy(b, syscon, lpcon, target))
 			goto fault;
 		dev_info(dev, "modem-gates-restored clk1=%08x\n", held);
 	}
@@ -610,6 +674,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-bb-bench") &&
+	    !of_property_present(dev->of_node, "esp,modem-gate-bench"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-gate-bench") &&
 	    (!of_property_present(dev->of_node, "esp,modem-pll-bench") ||
