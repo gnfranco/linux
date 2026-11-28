@@ -160,6 +160,95 @@ static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
 #define S31_MODEM_PLL_CONF	0x3d
 #define S31_MODEM_PLL_STATE	0xffff0000
 
+#define S31_MODEM_CLK_CONF1	0x14
+#define S31_WIFI_APB		BIT(10)
+/* Independent gates; the main BB group needs a separate reset. */
+#define S31_WIFI_BB44		BIT(2)
+#define S31_WIFI_BB80X1		BIT(7)
+
+/* ACTIVE (code 2) must cover both MODEM_APB and WIFI in the held map. */
+static_assert((S31_ICG_SYS_BITS & (BIT(30) | BIT(22))) == (BIT(30) | BIT(22)));
+
+static bool s31_pll_held_policy(struct s31_icg_bench *b, void __iomem *syscon,
+				void __iomem *lpcon)
+{
+	return s31_icg_bench_base_policy_conf(b, S31_MODEM_PLL_CONF) &&
+	       readl(b->pmu + S31_PMU_CLK_STATE3) == S31_MODEM_PLL_STATE &&
+	       readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) == S31_PMU_CFG_ACTIVE &&
+	       (readl(b->pmu + S31_PMU_CLK_STATE0) &
+		(S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)) ==
+	       (S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH) &&
+	       readl(syscon + 0x30) == 0x02508080 &&
+	       readl(lpcon + 0x58) == 0x02508150 &&
+	       readl(syscon + 0x0c) == S31_ICG_SYS_BITS &&
+	       readl(lpcon + 0x20) == S31_ICG_LP_BITS &&
+	       readl(syscon + 0x04) == 0x00201002 && readl(lpcon + 0x18) == 4;
+}
+
+static bool s31_gate_policy(struct s31_icg_bench *b, void __iomem *syscon,
+			    void __iomem *lpcon, u32 target)
+{
+	unsigned int conf;
+
+	return b->granted && !regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) &&
+	       conf == target && s31_pll_held_policy(b, syscon, lpcon);
+}
+
+/*
+ * Clock readback only. The SDK pulses BB reset for bring-up and has no
+ * symmetric disable for ADC/common or private FE. Leave those paths alone.
+ */
+static int s31_wifi_gate_bench(struct device *dev, struct s31_icg_bench *b,
+			       void __iomem *syscon, void __iomem *lpcon, u32 target)
+{
+	static const u32 stages[] = { S31_WIFI_APB, S31_WIFI_BB44, S31_WIFI_BB80X1 };
+	void __iomem *reg = syscon + S31_MODEM_CLK_CONF1;
+	unsigned int attempted = 0;
+	u32 held = 0, word, mask;
+	int ret = 0;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	while (attempted < ARRAY_SIZE(stages)) {
+		if (!s31_gate_policy(b, syscon, lpcon, target))
+			goto fault;
+		word = readl(reg);
+		if (word != held)
+			goto fault;
+
+		mask = stages[attempted++];
+		held |= mask;
+		writel(word | mask, reg);
+		if (readl(reg) != held || !s31_gate_policy(b, syscon, lpcon, target)) {
+			ret = -EIO;
+			break;
+		}
+		dev_info(dev, "modem-gates-held clk1=%08x\n", held);
+	}
+
+	while (attempted) {
+		mask = stages[--attempted];
+		if (!s31_gate_policy(b, syscon, lpcon, target))
+			goto fault;
+
+		/* A partial update may have set any subset of this stage. */
+		word = readl(reg);
+		held &= ~mask;
+		if ((word & ~mask) != held)
+			goto fault;
+		writel(word & ~mask, reg);
+		if (readl(reg) != held || !s31_gate_policy(b, syscon, lpcon, target))
+			goto fault;
+		dev_info(dev, "modem-gates-restored clk1=%08x\n", held);
+	}
+	return ret;
+
+fault:
+	s31_icg_bench_fault = true;
+	dev_err(dev, "modem-gate-fault: attempted=%u expected=%08x; retaining PLL and ICG\n",
+		attempted, held);
+	return -EIO;
+}
+
 static int s31_modem_pll_bench(struct device *dev, struct s31_icg_bench *b,
 			       void __iomem *syscon, void __iomem *lpcon)
 {
@@ -193,22 +282,18 @@ static int s31_modem_pll_bench(struct device *dev, struct s31_icg_bench *b,
 	if (!ret)
 		ret = regmap_read(b->hp, S31_HP_MODEM_CONF, &observed);
 	if (!ret && (observed != target ||
-		     !s31_icg_bench_base_policy_conf(b, S31_MODEM_PLL_CONF) ||
-		     readl(b->pmu + S31_PMU_CLK_STATE3) != pll_state ||
-		     readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != S31_PMU_CFG_ACTIVE ||
-		     (readl(b->pmu + S31_PMU_CLK_STATE0) &
-		      (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)) !=
-		     (S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH) ||
-		     readl(syscon + 0x30) != 0x02508080 ||
-		     readl(lpcon + 0x58) != 0x02508150 ||
-		     readl(syscon + 0x0c) != S31_ICG_SYS_BITS ||
-		     readl(lpcon + 0x20) != S31_ICG_LP_BITS ||
-		     readl(syscon + 0x04) != 0x00201002 ||
-		     readl(syscon + 0x14) || readl(lpcon + 0x18) != 4))
+		     !s31_pll_held_policy(b, syscon, lpcon) ||
+		     readl(syscon + S31_MODEM_CLK_CONF1)))
 		ret = -EIO;
 	if (!ret)
 		dev_info(dev, "modem-pll-held conf=%08x pll_state=%08x\n",
 			 observed, pll_state);
+
+	if (!ret && of_property_present(dev->of_node, "esp,modem-gate-bench")) {
+		ret = s31_wifi_gate_bench(dev, b, syscon, lpcon, target);
+		if (s31_icg_bench_fault)
+			return -EIO;
+	}
 
 	/*
 	 * Even a reported write failure may have modified owned bits.
@@ -525,6 +610,11 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-gate-bench") &&
+	    (!of_property_present(dev->of_node, "esp,modem-pll-bench") ||
+	     !of_property_present(dev->of_node, "esp,modem-icg-bench")))
+		return -EINVAL;
 
 	if (!of_property_present(dev->of_node, "esp,modem-hp-clkrst"))
 		return of_property_present(dev->of_node, "esp,modem-icg-bench") ? -EINVAL : 0;
