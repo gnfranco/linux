@@ -69,7 +69,7 @@ struct s31_icg_bench {
 	u32 active_code, sys_bits;
 	unsigned int sar_checks;
 	struct regmap *lp_aon;
-	void __iomem *lp_peri, *adc;
+	void __iomem *lp_peri, *adc, *ana;
 	u32 sar_clk, sar_date, sar_words[10];
 };
 
@@ -407,6 +407,118 @@ static bool s31_cal_clock_policy(struct s31_icg_bench *b, void __iomem *syscon,
 	       !readl(syscon + S31_MODEM_RST_CONF);
 }
 
+/*
+ * Read a single documented BBPLL status register (no arbitrary commands).
+ * The two masters share a slave-selection word. Linux boot-only mutex
+ * and exclusive MMIO claim are not proof of exclusion of firmware.
+ */
+#define S31_ANA_DATE		0x3c
+#define S31_ANA_DATE_ID		0x02411290
+#define S31_ANA_BUSY		BIT(25)
+#define S31_ANA_WR		BIT(24)
+#define S31_ANA_CONF1		0x1c
+#define S31_ANA_CONF2		0x20
+#define S31_ANA_SLAVES		GENMASK(15, 2)
+#define S31_ANA_BBPLL_SELECT	BIT(7)
+#define S31_ANA_BBPLL_ROUTE	BIT(9)
+#define S31_ANA_BBPLL_STATUS	0x0866
+#define S31_ANA_ARB_DIS		BIT(11)
+
+static bool s31_ana_idle(void __iomem *ana)
+{
+	return !((readl(ana) | readl(ana + 4)) & S31_ANA_BUSY) &&
+	       !(readl(ana + 0x2c) & S31_ANA_ARB_DIS) &&
+	       !(readl(ana + 0x14) & (BIT(1) | BIT(2)));
+}
+
+static int s31_ana_read_bench(struct device *dev, struct s31_icg_bench *b,
+			      void __iomem *syscon, void __iomem *lpcon, u32 target)
+{
+	void __iomem *ana = b->ana, *ctrl;
+	u32 cfg, route, selected, status, date, pmu, timing[2], val[2];
+	unsigned int master, i;
+	int ret;
+
+	if (!ana)
+		return 0;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!s31_cal_clock_policy(b, syscon, lpcon, target, 0x10201002) ||
+	    readl(syscon + 0x14) != 0x003be5ff ||
+	    s31_sar_read(dev, b, "ana-pre", false))
+		return -EAGAIN;
+
+	date = readl(ana + S31_ANA_DATE);
+	cfg = readl(ana + S31_ANA_CONF1);
+	route = readl(ana + S31_ANA_CONF2);
+	pmu = readl(b->pmu + 0x208);
+	timing[0] = readl(ana + 0x08);
+	timing[1] = readl(ana + 0x0c);
+	dev_info(dev, "modem-ana date=%08x ctrl=%08x/%08x cfg=%08x route=%08x pmu=%08x\n",
+		 date, readl(ana), readl(ana + 4), cfg, route, pmu);
+	dev_info(dev, "modem-ana timing=%08x/%08x arb=%08x burst=%08x\n",
+		 timing[0], timing[1], readl(ana + 0x2c), readl(ana + 0x14));
+
+	/* The pre-existing root gate stays on. Do not reset either master. */
+	if ((date & GENMASK(27, 0)) != S31_ANA_DATE_ID ||
+	    !s31_ana_idle(ana) || cfg != readl(ana + S31_ANA_CONF1) ||
+	    route != readl(ana + S31_ANA_CONF2))
+		return -EAGAIN;
+
+	/* SDK block select is active low; change only the documented bits. */
+	selected = (cfg & ~S31_ANA_SLAVES) |
+		   (S31_ANA_SLAVES & ~S31_ANA_BBPLL_SELECT);
+	master = route & S31_ANA_BBPLL_ROUTE ? 0 : 1;
+	ctrl = ana + master * 4;
+
+	writel(selected & GENMASK(23, 0), ana + S31_ANA_CONF1);
+	if (readl(ana + S31_ANA_CONF1) != selected)
+		goto fault;
+	for (i = 0; i < ARRAY_SIZE(val); i++) {
+		if (!s31_ana_idle(ana) ||
+		    readl(ana + S31_ANA_CONF1) != selected ||
+		    readl(ana + S31_ANA_CONF2) != route)
+			goto fault;
+
+		/* WR=0: read slave 0x66 register 8; never replay a CTRL word. */
+		writel(S31_ANA_BBPLL_STATUS, ctrl);
+		ret = readl_poll_timeout(ctrl, status, !(status & S31_ANA_BUSY),
+					 1, 10000);
+		if (ret || !s31_ana_idle(ana) ||
+		    (status & (S31_ANA_WR | GENMASK(15, 0))) != S31_ANA_BBPLL_STATUS)
+			goto fault;
+		val[i] = (status >> 16) & 0xff;
+		dev_info(dev, "modem-ana-bbpll master=%u status=%08x data=%02x\n",
+			 master, status, val[i]);
+	}
+
+	if (readl(ana + S31_ANA_CONF1) != selected ||
+	    readl(ana + S31_ANA_CONF2) != route || !s31_ana_idle(ana))
+		goto fault;
+	writel(cfg & GENMASK(23, 0), ana + S31_ANA_CONF1);
+	if (readl(ana + S31_ANA_CONF1) != cfg ||
+	    readl(ana + S31_ANA_CONF2) != route ||
+	    readl(ana + S31_ANA_DATE) != date ||
+	    readl(ana + 0x08) != timing[0] || readl(ana + 0x0c) != timing[1] ||
+	    readl(b->pmu + 0x208) != pmu || !s31_ana_idle(ana) ||
+	    !s31_cal_clock_policy(b, syscon, lpcon, target, 0x10201002) ||
+	    readl(syscon + 0x14) != 0x003be5ff ||
+	    s31_sar_read(dev, b, "ana-restored", false))
+		goto fault;
+
+	dev_info(dev, "modem-ana-restored cfg=%08x data=%02x/%02x\n",
+		 cfg, val[0], val[1]);
+	/* A zero response with no observed BUSY edge is inconclusive. */
+	if (!val[0] || val[0] != val[1])
+		return -EIO;
+	return 0;
+
+fault:
+	s31_icg_bench_fault = true;
+	dev_err(dev, "modem-ana-fault: transaction uncertain; prerequisites retained\n");
+	return -EIO;
+}
+
 static int s31_cal_clock_bench(struct device *dev, struct s31_icg_bench *b,
 			       void __iomem *syscon, void __iomem *lpcon, u32 target)
 {
@@ -454,6 +566,10 @@ static int s31_cal_clock_bench(struct device *dev, struct s31_icg_bench *b,
 			goto fault;
 		dev_info(dev, "modem-cal-held clk0=%08x clk1=%08x\n", held[0], held[1]);
 	}
+
+	ret = s31_ana_read_bench(dev, b, syscon, lpcon, target);
+	if (s31_icg_bench_fault)
+		goto fault;
 
 	while (attempted) {
 		if (!s31_cal_clock_policy(b, syscon, lpcon, target, held[0]) ||
@@ -895,6 +1011,15 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	if (ret)
 		goto out;
 
+	if (of_property_present(dev->of_node, "esp,modem-ana-read-bench")) {
+		b.ana = esp32s31_wifi_map_snapshot(pdev, "modem-ana",
+						  0x2010f800, 0x40);
+		if (IS_ERR(b.ana)) {
+			ret = PTR_ERR(b.ana);
+			goto out;
+		}
+	}
+
 	b.granted = true;
 	ret = s31_icg_acquire(&lease, &io, &b, baseline, req, ARRAY_SIZE(req));
 	if (ret)
@@ -1026,6 +1151,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-ana-read-bench") &&
+	    !of_property_present(dev->of_node, "esp,modem-cal-clock-bench"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-cal-clock-bench") &&
 	    !of_property_present(dev->of_node, "esp,modem-fe-bench"))
