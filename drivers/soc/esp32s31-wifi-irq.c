@@ -8,10 +8,13 @@
 #include <linux/irq.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+
+#include "esp32s31-wifi-clock-lease.h"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -45,13 +48,215 @@ static void __iomem *esp32s31_wifi_map_snapshot(struct platform_device *pdev,
 #define S31_PMU_FORCE_MASK	GENMASK(5, 0)
 #define S31_PMU_FORCE_ON	(BIT(2) | BIT(3) | BIT(4))
 
+/* Bench-only, short-lived lease; no gate, PLL, reset or PMU writes. */
+#define S31_PMU_ACTIVE_ICG_MODEM	0x014
+#define S31_PMU_ICG_CODE_MASK	GENMASK(22, 21)
+#define S31_PMU_ICG_SWITCH	BIT(20)
+#define S31_PMU_STABLE_MAIN	0x08100800
+
+static DEFINE_MUTEX(s31_icg_bench_lock);
+static bool s31_icg_bench_fault;
+
+struct s31_icg_bench {
+	struct regmap *map[S31_ICG_COUNT];
+	struct regmap *hp;
+	void __iomem *pmu;
+	int irq[2];
+	bool granted;
+	u32 active_code;
+};
+
+static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
+
+static bool s31_icg_bench_policy(struct s31_icg_bench *b)
+{
+	unsigned int ctrl, conf;
+	int i;
+	bool masked;
+
+	if (regmap_read(b->hp, S31_HP_MODEM_CTRL0, &ctrl) ||
+	    regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) ||
+	    !(ctrl & S31_MODEM_BUS_GATE) ||
+	    (conf & S31_MODEM_CONF_FIELDS) != 0x25 ||
+	    readl(b->pmu + S31_PMU_ACTIVE_POWER) != 0 ||
+	    readl(b->pmu + S31_PMU_MODEM_PWR) != S31_PMU_FORCE_ON ||
+	    readl(b->pmu + S31_PMU_MODEM_TOP) != S31_PMU_FORCE_ON ||
+	    readl(b->pmu + S31_PMU_MAIN_STATE) != S31_PMU_STABLE_MAIN ||
+	    readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != b->active_code ||
+	    (readl(b->pmu + S31_PMU_CLK_STATE0) &
+	     (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)))
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(b->irq); i++) {
+		if (irq_get_irqchip_state(b->irq[i], IRQCHIP_STATE_MASKED, &masked) ||
+		    !masked)
+			return false;
+	}
+	return true;
+}
+
+static int s31_icg_bench_owned(void *ctx, const void *owner)
+{
+	struct s31_icg_bench *b = ctx;
+
+	return owner == b && b->granted && s31_icg_bench_policy(b);
+}
+
+static int s31_icg_bench_read(void *ctx, unsigned int reg, u32 *value)
+{
+	struct s31_icg_bench *b = ctx;
+
+	if (reg >= S31_ICG_COUNT || !s31_icg_bench_owned(b, b))
+		return -ESTALE;
+	return regmap_read(b->map[reg], s31_icg_offset[reg], value);
+}
+
+static int s31_icg_bench_update(void *ctx, unsigned int reg, u32 mask, u32 value)
+{
+	struct s31_icg_bench *b = ctx;
+	const u32 allowed[] = { S31_ICG_SYS_BITS, S31_ICG_LP_BITS };
+
+	if (reg >= S31_ICG_COUNT || !mask || mask & ~allowed[reg] ||
+	    value & ~mask)
+		return -EINVAL;
+	if (!s31_icg_bench_owned(b, b))
+		return -ESTALE;
+	return regmap_update_bits(b->map[reg], s31_icg_offset[reg], mask, value);
+}
+
+static bool s31_icg_sys_reg(struct device *dev, unsigned int reg)
+{
+	return reg == 0x0c;
+}
+
+static bool s31_icg_lp_reg(struct device *dev, unsigned int reg)
+{
+	return reg == 0x20;
+}
+
+/*
+ * Only the two policy words are writable. The named devm resources exclude
+ * other Linux claimants of these apertures; this is not a firmware grant.
+ * Restrict to the observed inactive selector and known bench baseline.
+ */
+static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
+			    void __iomem *pmu, void __iomem *syscon,
+			    void __iomem *lpcon, const int *irqs)
+{
+	struct device *dev = &pdev->dev;
+	const struct regmap_config syscfg = {
+		.name = "s31-icg-sys",
+		.reg_bits = 32, .val_bits = 32, .reg_stride = 4,
+		.max_register = 0x0c,
+		.readable_reg = s31_icg_sys_reg,
+		.writeable_reg = s31_icg_sys_reg,
+	};
+	const struct regmap_config lpcfg = {
+		.name = "s31-icg-lp",
+		.reg_bits = 32, .val_bits = 32, .reg_stride = 4,
+		.max_register = 0x20,
+		.readable_reg = s31_icg_lp_reg,
+		.writeable_reg = s31_icg_lp_reg,
+	};
+	struct s31_icg_bench b = { .hp = hp, .pmu = pmu,
+				   .irq = { irqs[0], irqs[1] } };
+	const struct s31_icg_io io = {
+		.ctx = &b, .owned = s31_icg_bench_owned,
+		.read = s31_icg_bench_read, .update = s31_icg_bench_update,
+	};
+	const struct s31_icg_request req[] = {
+		{ S31_ICG_SYSCON, S31_ICG_SYS_BITS },
+		{ S31_ICG_LPCON, S31_ICG_LP_BITS },
+	};
+	const u32 baseline[] = { 0, 0 };
+	struct s31_icg_lease lease = {};
+	u32 sys, lp, active_cfg;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "esp,modem-icg-bench"))
+		return 0;
+
+	mutex_lock(&s31_icg_bench_lock);
+	if (s31_icg_bench_fault) {
+		ret = -EIO;
+		goto out;
+	}
+
+	active_cfg = readl(pmu + S31_PMU_ACTIVE_ICG_MODEM);
+	b.active_code = active_cfg;
+	dev_info(dev, "modem-icg-selector active_cfg=%08x selected=%u switch=%u\n",
+		 active_cfg, (readl(pmu + S31_PMU_CLK_STATE0) >> 21) & 3,
+		 !!(readl(pmu + S31_PMU_CLK_STATE0) & S31_PMU_ICG_SWITCH));
+
+	/* The state maps being added must be inactive in the present mode. */
+	if ((active_cfg >> 30) != 0 || !s31_icg_bench_policy(&b) ||
+	    readl(syscon + 0x30) != 0x02508080 ||
+	    readl(lpcon + 0x58) != 0x02508150 ||
+	    readl(syscon + 0x04) != 0x00201002 ||
+	    readl(syscon + 0x14) != 0 ||
+	    readl(lpcon + 0x18) != 4) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	b.map[0] = devm_regmap_init_mmio(dev, syscon, &syscfg);
+	if (IS_ERR(b.map[0])) {
+		ret = PTR_ERR(b.map[0]);
+		goto out;
+	}
+	b.map[1] = devm_regmap_init_mmio(dev, lpcon, &lpcfg);
+	if (IS_ERR(b.map[1])) {
+		ret = PTR_ERR(b.map[1]);
+		goto out;
+	}
+
+	b.granted = true;
+	ret = s31_icg_acquire(&lease, &io, &b, baseline, req, ARRAY_SIZE(req));
+	if (ret)
+		goto check_fault;
+
+	ret = s31_icg_bench_read(&b, S31_ICG_SYSCON, &sys);
+	if (!ret)
+		ret = s31_icg_bench_read(&b, S31_ICG_LPCON, &lp);
+	if (!ret && (sys != S31_ICG_SYS_BITS || lp != S31_ICG_LP_BITS))
+		ret = -EIO;
+	if (!ret)
+		dev_info(dev, "modem-icg-held sys=%08x lp=%08x\n", sys, lp);
+
+	/* Always attempt to release the acquired lease, even on read failure. */
+	if (s31_icg_release(&lease, &b))
+		ret = -EIO;
+
+check_fault:
+	if (lease.state == S31_ICG_FAULT) {
+		s31_icg_bench_fault = true;
+		dev_err(dev, "modem-icg-fault: reboot required; journal=%08x/%08x\n",
+			lease.added[0], lease.added[1]);
+		ret = -EIO;
+	} else if (!ret) {
+		if (!s31_icg_bench_policy(&b) ||
+		    readl(syscon + 0x04) != 0x00201002 ||
+		    readl(syscon + 0x14) != 0 || readl(lpcon + 0x18) != 4) {
+			s31_icg_bench_fault = true;
+			ret = -EIO;
+		} else {
+			dev_info(dev, "modem-icg-restored sys=00000000 lp=00000000\n");
+		}
+	}
+	b.granted = false;
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+
 /*
  * Bench-only observation. Force bits describe programmed policy, not rail
  * telemetry. Require the exact forced-on policy before attempting reads in
  * the modem windows; never switch power, reset or clock state here.
  */
 static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
-				     unsigned int ctrl, unsigned int conf)
+				     struct regmap *hp, unsigned int ctrl,
+				     unsigned int conf, const int *irqs)
 {
 	struct device *dev = &pdev->dev;
 	void __iomem *pmu, *syscon, *lpcon;
@@ -59,7 +264,7 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 	u32 sc0, sc1, sicg, lc, licg;
 
 	if (!of_property_present(dev->of_node, "esp,modem-pmu-snapshot"))
-		return 0;
+		return of_property_present(dev->of_node, "esp,modem-icg-bench") ? -EINVAL : 0;
 
 	pmu = esp32s31_wifi_map_snapshot(pdev, "pmu", 0x20704000, 0x400);
 	if (IS_ERR(pmu))
@@ -81,7 +286,7 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 	    (pwr & S31_PMU_FORCE_MASK) != S31_PMU_FORCE_ON ||
 	    (top & S31_PMU_FORCE_MASK) != S31_PMU_FORCE_ON) {
 		dev_info(dev, "modem-window-snapshot skipped: policy unqualified\n");
-		return 0;
+		return of_property_present(dev->of_node, "esp,modem-icg-bench") ? -EAGAIN : 0;
 	}
 
 	/* Do not map the modem apertures unless the above policy passed. */
@@ -115,11 +320,12 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 
 	dev_info(dev, "modem-window-snapshot clk0=%08x clk1=%08x sys_icg=%08x lp_clk=%08x lp_icg=%08x\n",
 		 sc0, sc1, sicg, lc, licg);
-	return 0;
+	return s31_icg_bench_run(pdev, hp, pmu, syscon, lpcon, irqs);
 }
 
 /* Optional experimental diagnostic; do not touch clocks or reset here. */
-static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev)
+static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
+				       const int *irqs)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
@@ -129,7 +335,7 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev)
 	int ret;
 
 	if (!of_property_present(dev->of_node, "esp,modem-hp-clkrst"))
-		return 0;
+		return of_property_present(dev->of_node, "esp,modem-icg-bench") ? -EINVAL : 0;
 
 	np = of_parse_phandle(dev->of_node, "esp,modem-hp-clkrst", 0);
 	if (!np)
@@ -156,7 +362,7 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev)
 		 !!(ctrl & S31_MODEM_BUS_GATE), (unsigned int)(conf & S31_MODEM_CONF_FIELDS),
 		 !!(conf & BIT(0)), !!(conf & BIT(1)), !!(conf & BIT(2)),
 		 !!(conf & BIT(3)), !!(conf & BIT(4)), !!(conf & BIT(5)));
-	return esp32s31_wifi_pmu_snapshot(pdev, ctrl, conf);
+	return esp32s31_wifi_pmu_snapshot(pdev, map, ctrl, conf, irqs);
 }
 
 static const struct {
@@ -250,7 +456,7 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		dev_info(dev, "%s source=%u virq=%d slot=%lu physical_masked=1\n",
 			 wifi_irqs[i].name, wifi_irqs[i].source, irqs[i], slots[i]);
 
-	ret = esp32s31_wifi_clock_snapshot(pdev);
+	ret = esp32s31_wifi_clock_snapshot(pdev, irqs);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot read modem clock snapshot\n");
 
