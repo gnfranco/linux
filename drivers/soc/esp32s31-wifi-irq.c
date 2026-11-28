@@ -4,6 +4,8 @@
 #include <linux/bits.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/irq.h>
 #include <linux/mfd/syscon.h>
@@ -48,7 +50,7 @@ static void __iomem *esp32s31_wifi_map_snapshot(struct platform_device *pdev,
 #define S31_PMU_FORCE_MASK	GENMASK(5, 0)
 #define S31_PMU_FORCE_ON	(BIT(2) | BIT(3) | BIT(4))
 
-/* Bench-only, short-lived lease; no gate, PLL, reset or PMU writes. */
+/* Bench-only, short-lived lease; no gate, PLL or reset writes. */
 #define S31_PMU_ACTIVE_ICG_MODEM	0x014
 #define S31_PMU_ICG_CODE_MASK	GENMASK(22, 21)
 #define S31_PMU_ICG_SWITCH	BIT(20)
@@ -68,7 +70,7 @@ struct s31_icg_bench {
 
 static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
 
-static bool s31_icg_bench_policy(struct s31_icg_bench *b)
+static bool s31_icg_bench_base_policy(struct s31_icg_bench *b)
 {
 	unsigned int ctrl, conf;
 	int i;
@@ -81,10 +83,7 @@ static bool s31_icg_bench_policy(struct s31_icg_bench *b)
 	    readl(b->pmu + S31_PMU_ACTIVE_POWER) != 0 ||
 	    readl(b->pmu + S31_PMU_MODEM_PWR) != S31_PMU_FORCE_ON ||
 	    readl(b->pmu + S31_PMU_MODEM_TOP) != S31_PMU_FORCE_ON ||
-	    readl(b->pmu + S31_PMU_MAIN_STATE) != S31_PMU_STABLE_MAIN ||
-	    readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != b->active_code ||
-	    (readl(b->pmu + S31_PMU_CLK_STATE0) &
-	     (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)))
+	    readl(b->pmu + S31_PMU_MAIN_STATE) != S31_PMU_STABLE_MAIN)
 		return false;
 
 	for (i = 0; i < ARRAY_SIZE(b->irq); i++) {
@@ -93,6 +92,93 @@ static bool s31_icg_bench_policy(struct s31_icg_bench *b)
 			return false;
 	}
 	return true;
+}
+
+static bool s31_icg_bench_policy(struct s31_icg_bench *b)
+{
+	return s31_icg_bench_base_policy(b) &&
+	       readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) == b->active_code &&
+	       !(readl(b->pmu + S31_PMU_CLK_STATE0) &
+		 (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH));
+}
+
+/*
+ * The PMU commands are write-triggered (WT), not ordinary R/W words.
+ * Never read/modify/write either command register.
+ */
+#define S31_PMU_IMM_MODEM_ICG	0x104
+#define S31_PMU_IMM_SLEEP_SYSCLK	0x0f8
+#define S31_PMU_UPDATE_MODEM	BIT(31)
+#define S31_PMU_UPDATE_SWITCH	BIT(28)
+#define S31_PMU_CFG_ACTIVE	BIT(31)
+#define S31_PMU_STATE_ACTIVE	BIT(22)
+
+static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
+{
+	u32 v;
+	int ret;
+
+	if (!s31_icg_bench_base_policy(b))
+		return -ESTALE;
+
+	/*
+	 * Only two exact configuration values are qualified for this bench.
+	 * Reject unexpected firmware changes; preserve other fields.
+	 */
+	v = readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM);
+	if (v != 0 && v != S31_PMU_CFG_ACTIVE)
+		return -ESTALE;
+	writel(cfg, b->pmu + S31_PMU_ACTIVE_ICG_MODEM);
+	if (readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != cfg)
+		return -EIO;
+
+	writel(S31_PMU_UPDATE_MODEM, b->pmu + S31_PMU_IMM_MODEM_ICG);
+	writel(S31_PMU_UPDATE_SWITCH, b->pmu + S31_PMU_IMM_SLEEP_SYSCLK);
+
+	ret = readl_poll_timeout(b->pmu + S31_PMU_CLK_STATE0, v,
+				(v & S31_PMU_ICG_CODE_MASK) == expected,
+				10, 10000);
+	if (ret)
+		return ret;
+	if (!s31_icg_bench_base_policy(b) ||
+	    readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != cfg)
+		return -EIO;
+	return 0;
+}
+
+static int s31_icg_select_bench(struct device *dev, struct s31_icg_bench *b,
+				void __iomem *syscon, void __iomem *lpcon)
+{
+	u32 state;
+	int ret, restore;
+
+	if (!s31_icg_bench_policy(b) || b->active_code ||
+	    readl(syscon + 0x0c) != S31_ICG_SYS_BITS ||
+	    readl(lpcon + 0x20) != S31_ICG_LP_BITS)
+		return -EAGAIN;
+
+	/* After an attempted switch, restore the selector BEFORE the maps. */
+	ret = s31_icg_select(b, S31_PMU_CFG_ACTIVE, S31_PMU_STATE_ACTIVE);
+	if (!ret) {
+		state = readl(b->pmu + S31_PMU_CLK_STATE0);
+		dev_info(dev, "modem-icg-selected cfg=80000000 code=%u switch=%u\n",
+			 (state >> 21) & 3, !!(state & S31_PMU_ICG_SWITCH));
+		if (readl(syscon + 0x0c) != S31_ICG_SYS_BITS ||
+		    readl(lpcon + 0x20) != S31_ICG_LP_BITS ||
+		    readl(syscon + 0x04) != 0x00201002 ||
+		    readl(syscon + 0x14) || readl(lpcon + 0x18) != 4)
+			ret = -EIO;
+	}
+
+	restore = s31_icg_select(b, 0, 0);
+	if (restore || !s31_icg_bench_policy(b)) {
+		/* Do NOT clear the maps while their selection is unconfirmed. */
+		s31_icg_bench_fault = true;
+		dev_err(dev, "modem-icg-selector-fault: maps retained; reboot required\n");
+		return -EIO;
+	}
+	dev_info(dev, "modem-icg-selector-restored cfg=00000000 code=0 switch=0\n");
+	return ret;
 }
 
 static int s31_icg_bench_owned(void *ctx, const void *owner)
@@ -135,7 +221,8 @@ static bool s31_icg_lp_reg(struct device *dev, unsigned int reg)
 }
 
 /*
- * Only the two policy words are writable. The named devm resources exclude
+ * The policy regmaps allow only two words. The optional selector test
+ * also writes three exact PMU registers. Named devm resources exclude
  * other Linux claimants of these apertures; this is not a firmware grant.
  * Restrict to the observed inactive selector and known bench baseline.
  */
@@ -171,10 +258,14 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	const u32 baseline[] = { 0, 0 };
 	struct s31_icg_lease lease = {};
 	u32 sys, lp, active_cfg;
+	bool select = of_property_present(dev->of_node, "esp,modem-icg-select-bench");
 	int ret;
 
 	if (!of_property_present(dev->of_node, "esp,modem-icg-bench"))
-		return 0;
+		return select ? -EINVAL : 0;
+	/* No live rebind or user-initiated suspend during selector experiment. */
+	if (select && system_state != SYSTEM_SCHEDULING)
+		return -EBUSY;
 
 	mutex_lock(&s31_icg_bench_lock);
 	if (s31_icg_bench_fault) {
@@ -223,12 +314,17 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	if (!ret)
 		dev_info(dev, "modem-icg-held sys=%08x lp=%08x\n", sys, lp);
 
-	/* Always attempt to release the acquired lease, even on read failure. */
+	if (!ret && select)
+		ret = s31_icg_select_bench(dev, &b, syscon, lpcon);
+	if (s31_icg_bench_fault)
+		goto check_fault;
+
+	/* Always release after the selector is confirmed restored. */
 	if (s31_icg_release(&lease, &b))
 		ret = -EIO;
 
 check_fault:
-	if (lease.state == S31_ICG_FAULT) {
+	if (s31_icg_bench_fault || lease.state == S31_ICG_FAULT) {
 		s31_icg_bench_fault = true;
 		dev_err(dev, "modem-icg-fault: reboot required; journal=%08x/%08x\n",
 			lease.added[0], lease.added[1]);
