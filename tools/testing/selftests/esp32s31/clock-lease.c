@@ -49,7 +49,7 @@ static int read_word(void *ctx, unsigned int reg, __u32 *value)
 static int update(void *ctx, unsigned int reg, __u32 mask, __u32 value)
 {
 	struct bank *b = ctx;
-	const __u32 allowed[] = { 0x64606000, 0x66660000 };
+	const __u32 allowed[] = { 0x64646400, 0x66660000 };
 
 	CHECK(reg < S31_ICG_COUNT && b->writes < 8);
 	CHECK(mask && !(mask & ~allowed[reg]) && !(mask & ~b->lease.added[reg]));
@@ -116,6 +116,29 @@ static void success(void)
 	CHECK(!s31_icg_release(&b.lease, &b) && !b.writes);
 }
 
+static void calibration(void)
+{
+	const struct s31_icg_request cal[] = {
+		{ S31_ICG_SYSCON, S31_ICG_SYS_BITS | S31_ICG_CAL_BITS },
+		{ S31_ICG_LPCON, S31_ICG_LP_BITS },
+	};
+	struct bank b;
+
+	init(&b);
+	CHECK(!s31_icg_acquire(&b.lease, &b.io, &b, initial, cal, 2));
+	CHECK(b.word[0] == (initial[0] | 0x64646400));
+	CHECK(b.word[1] == (initial[1] | 0x66660000));
+	CHECK(!s31_icg_release(&b.lease, &b));
+	restored(&b);
+	reverse(&b);
+
+	init(&b);
+	b.bad_write = 2;
+	CHECK(s31_icg_acquire(&b.lease, &b.io, &b, initial, cal, 2) == -EIO);
+	restored(&b);
+	reverse(&b);
+}
+
 static void reject(void)
 {
 	struct bank b;
@@ -123,7 +146,8 @@ static void reject(void)
 
 	init(&b);
 	CHECK(s31_icg_acquire(&b.lease, &b.io, &b, initial, req, 2) == -EINVAL);
-	req[1] = (struct s31_icg_request){ S31_ICG_SYSCON, 1U << 18 }; /* BT */
+	/* BT MODEM state is outside the calibration lease. */
+	req[1] = (struct s31_icg_request){ S31_ICG_SYSCON, 1U << 17 };
 	CHECK(s31_icg_acquire(&b.lease, &b.io, &b, initial, req, 2) == -EINVAL);
 	req[1].reg = S31_ICG_COUNT;
 	CHECK(s31_icg_acquire(&b.lease, &b.io, &b, initial, req, 2) == -EINVAL);
@@ -200,6 +224,7 @@ static void faults(void)
 int main(void)
 {
 	success();
+	calibration();
 	reject();
 	rollback();
 	faults();
