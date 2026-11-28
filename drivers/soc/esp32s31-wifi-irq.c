@@ -50,7 +50,7 @@ static void __iomem *esp32s31_wifi_map_snapshot(struct platform_device *pdev,
 #define S31_PMU_FORCE_MASK	GENMASK(5, 0)
 #define S31_PMU_FORCE_ON	(BIT(2) | BIT(3) | BIT(4))
 
-/* Bench-only, short-lived lease; no gate, PLL or reset writes. */
+/* Bench-only, short-lived lease; no shared PLL or reset writes. */
 #define S31_PMU_ACTIVE_ICG_MODEM	0x014
 #define S31_PMU_ICG_CODE_MASK	GENMASK(22, 21)
 #define S31_PMU_ICG_SWITCH	BIT(20)
@@ -70,7 +70,8 @@ struct s31_icg_bench {
 
 static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
 
-static bool s31_icg_bench_base_policy(struct s31_icg_bench *b)
+static bool s31_icg_bench_base_policy_conf(struct s31_icg_bench *b,
+					   unsigned int expected)
 {
 	unsigned int ctrl, conf;
 	int i;
@@ -79,7 +80,7 @@ static bool s31_icg_bench_base_policy(struct s31_icg_bench *b)
 	if (regmap_read(b->hp, S31_HP_MODEM_CTRL0, &ctrl) ||
 	    regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) ||
 	    !(ctrl & S31_MODEM_BUS_GATE) ||
-	    (conf & S31_MODEM_CONF_FIELDS) != 0x25 ||
+	    (conf & S31_MODEM_CONF_FIELDS) != expected ||
 	    readl(b->pmu + S31_PMU_ACTIVE_POWER) != 0 ||
 	    readl(b->pmu + S31_PMU_MODEM_PWR) != S31_PMU_FORCE_ON ||
 	    readl(b->pmu + S31_PMU_MODEM_TOP) != S31_PMU_FORCE_ON ||
@@ -92,6 +93,11 @@ static bool s31_icg_bench_base_policy(struct s31_icg_bench *b)
 			return false;
 	}
 	return true;
+}
+
+static bool s31_icg_bench_base_policy(struct s31_icg_bench *b)
+{
+	return s31_icg_bench_base_policy_conf(b, 0x25);
 }
 
 static bool s31_icg_bench_policy(struct s31_icg_bench *b)
@@ -146,6 +152,89 @@ static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
 	return 0;
 }
 
+/*
+ * Lease only the modem consumer mux and gate, not the shared PLL root.
+ * The SDK changes these two bits together. Keep the remaining bits intact.
+ */
+#define S31_MODEM_PLL_MASK	(BIT(3) | BIT(4))
+#define S31_MODEM_PLL_CONF	0x3d
+#define S31_MODEM_PLL_STATE	0xffff0000
+
+static int s31_modem_pll_bench(struct device *dev, struct s31_icg_bench *b,
+			       void __iomem *syscon, void __iomem *lpcon)
+{
+	unsigned int initial, observed, target;
+	u32 pll_state;
+	int ret, restore;
+
+	if (!of_property_present(dev->of_node, "esp,modem-pll-bench"))
+		return 0;
+
+	if (!s31_icg_bench_base_policy(b) ||
+	    readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != S31_PMU_CFG_ACTIVE ||
+	    (readl(b->pmu + S31_PMU_CLK_STATE0) &
+	     (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)) !=
+	    (S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH))
+		return -EAGAIN;
+
+	pll_state = readl(b->pmu + S31_PMU_CLK_STATE3);
+	/* Aggregate PMU state, not independent proof of analog PLL lock. */
+	if (pll_state != S31_MODEM_PLL_STATE)
+		return -EAGAIN;
+	ret = regmap_read(b->hp, S31_HP_MODEM_CONF, &initial);
+	if (ret)
+		return ret;
+	if ((initial & S31_MODEM_CONF_FIELDS) != 0x25)
+		return -EAGAIN;
+	target = initial | S31_MODEM_PLL_MASK;
+
+	ret = regmap_update_bits(b->hp, S31_HP_MODEM_CONF,
+				 S31_MODEM_PLL_MASK, S31_MODEM_PLL_MASK);
+	if (!ret)
+		ret = regmap_read(b->hp, S31_HP_MODEM_CONF, &observed);
+	if (!ret && (observed != target ||
+		     !s31_icg_bench_base_policy_conf(b, S31_MODEM_PLL_CONF) ||
+		     readl(b->pmu + S31_PMU_CLK_STATE3) != pll_state ||
+		     readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != S31_PMU_CFG_ACTIVE ||
+		     (readl(b->pmu + S31_PMU_CLK_STATE0) &
+		      (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)) !=
+		     (S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH) ||
+		     readl(syscon + 0x30) != 0x02508080 ||
+		     readl(lpcon + 0x58) != 0x02508150 ||
+		     readl(syscon + 0x0c) != S31_ICG_SYS_BITS ||
+		     readl(lpcon + 0x20) != S31_ICG_LP_BITS ||
+		     readl(syscon + 0x04) != 0x00201002 ||
+		     readl(syscon + 0x14) || readl(lpcon + 0x18) != 4))
+		ret = -EIO;
+	if (!ret)
+		dev_info(dev, "modem-pll-held conf=%08x pll_state=%08x\n",
+			 observed, pll_state);
+
+	/*
+	 * Even a reported write failure may have modified owned bits.
+	 * Do not overwrite any drift in unrelated fields.
+	 */
+	restore = regmap_read(b->hp, S31_HP_MODEM_CONF, &observed);
+	if (!restore && (observed & ~S31_MODEM_PLL_MASK) ==
+			(initial & ~S31_MODEM_PLL_MASK))
+		restore = regmap_update_bits(b->hp, S31_HP_MODEM_CONF,
+					     S31_MODEM_PLL_MASK, 0);
+	else
+		restore = -EIO;
+	if (!restore)
+		restore = regmap_read(b->hp, S31_HP_MODEM_CONF, &observed);
+	if (restore || observed != initial ||
+	    !s31_icg_bench_base_policy(b) ||
+	    readl(b->pmu + S31_PMU_CLK_STATE3) != pll_state) {
+		s31_icg_bench_fault = true;
+		dev_err(dev, "modem-pll-fault: source restore unconfirmed; maps retained\n");
+		return -EIO;
+	}
+	dev_info(dev, "modem-pll-restored conf=%08x pll_state=%08x\n",
+		 observed, pll_state);
+	return ret;
+}
+
 static int s31_icg_select_bench(struct device *dev, struct s31_icg_bench *b,
 				void __iomem *syscon, void __iomem *lpcon)
 {
@@ -168,7 +257,11 @@ static int s31_icg_select_bench(struct device *dev, struct s31_icg_bench *b,
 		    readl(syscon + 0x04) != 0x00201002 ||
 		    readl(syscon + 0x14) || readl(lpcon + 0x18) != 4)
 			ret = -EIO;
+		if (!ret)
+			ret = s31_modem_pll_bench(dev, b, syscon, lpcon);
 	}
+	if (s31_icg_bench_fault)
+		return -EIO;
 
 	restore = s31_icg_select(b, 0, 0);
 	if (restore || !s31_icg_bench_policy(b)) {
@@ -259,8 +352,11 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	struct s31_icg_lease lease = {};
 	u32 sys, lp, active_cfg;
 	bool select = of_property_present(dev->of_node, "esp,modem-icg-select-bench");
+	bool pll = of_property_present(dev->of_node, "esp,modem-pll-bench");
 	int ret;
 
+	if (pll && !select)
+		return -EINVAL;
 	if (!of_property_present(dev->of_node, "esp,modem-icg-bench"))
 		return select ? -EINVAL : 0;
 	/* No live rebind or user-initiated suspend during selector experiment. */
