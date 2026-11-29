@@ -2,6 +2,7 @@
 /* Experimental reservation of the two ESP32-S31 Wi-Fi group 1 IRQs. */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -19,6 +20,7 @@
 #include <linux/uaccess.h>
 
 #include "esp32s31-wifi-clock-lease.h"
+#include "esp32s31-wifi-prepared.h"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -290,7 +292,6 @@ static bool s31_icg_bench_policy(struct s31_icg_bench *b)
 #define S31_PMU_IMM_SLEEP_SYSCLK	0x0f8
 #define S31_PMU_UPDATE_MODEM	BIT(31)
 #define S31_PMU_UPDATE_SWITCH	BIT(28)
-#define S31_PMU_CFG_ACTIVE	BIT(31)
 #define S31_PMU_STATE_ACTIVE	BIT(22)
 
 static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
@@ -330,16 +331,10 @@ static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
  * Lease only the modem consumer mux and gate, not the shared PLL root.
  * The SDK changes these two bits together. Keep the remaining bits intact.
  */
-#define S31_MODEM_PLL_MASK	(BIT(3) | BIT(4))
 #define S31_MODEM_PLL_CONF	0x3d
 #define S31_MODEM_PLL_STATE	0xffff0000
 
 #define S31_MODEM_CLK_CONF1	0x14
-#define S31_WIFI_APB		BIT(10)
-/* Independent gates; the main BB group needs a separate reset. */
-#define S31_WIFI_BB44		BIT(2)
-#define S31_WIFI_BB80X1		BIT(7)
-
 /* ACTIVE (code 2) must cover both MODEM_APB and WIFI in the held map. */
 static_assert((S31_ICG_SYS_BITS & (BIT(30) | BIT(22))) == (BIT(30) | BIT(22)));
 
@@ -380,8 +375,6 @@ static bool s31_gate_policy(struct s31_icg_bench *b, void __iomem *syscon,
  * reversible clock operation. Restrict it to a quiescent boot bench.
  */
 #define S31_MODEM_RST_CONF	0x10
-#define S31_WIFI_BB_RESET	BIT(8)
-#define S31_WIFI_BB_MAIN	0x17b
 
 static int s31_wifi_bb_reset(struct device *dev, struct s31_icg_bench *b,
 			     void __iomem *syscon, void __iomem *lpcon,
@@ -426,9 +419,6 @@ fault:
  */
 #define S31_CAL_CLK0_BASE	0x00201002
 #define S31_CAL_CLK1_BASE	0x0038e5ff
-#define S31_CAL_BT_BB		BIT(17)
-#define S31_CAL_BT_APB		BIT(16)
-#define S31_CAL_SEC_APB		BIT(28)
 
 static bool s31_cal_clock_policy(struct s31_icg_bench *b, void __iomem *syscon,
 				 void __iomem *lpcon, u32 target, u32 clk0)
@@ -634,6 +624,17 @@ fault:
 	return -EIO;
 }
 
+static bool s31_fe_sar_baseline(struct s31_icg_bench *b)
+{
+	static const u32 sar_baseline[] = {
+		0x0003c000, 0x0003c000, 0x0000a000, 0, 0,
+		0, 0x000000ff, 0, 0, 0
+	};
+
+	return b->adc && b->sar_clk == 0x40000004 && b->sar_date == S31_ADC_DATE_ID &&
+	       !memcmp(b->sar_words, sar_baseline, sizeof(sar_baseline));
+}
+
 /*
  * Bench only: match the SDK's enable order, without executing PHY or ADC
  * operations. Unlike the SDK, release only the gates added by this test
@@ -646,10 +647,6 @@ static int s31_wifi_fe_bench(struct device *dev, struct s31_icg_bench *b,
 	static const u32 stages[] = {
 		BIT(15), BIT(13), BIT(14), BIT(21), BIT(19), BIT(20)
 	};
-	static const u32 sar_baseline[] = {
-		0x0003c000, 0x0003c000, 0x0000a000, 0, 0,
-		0, 0x000000ff, 0, 0, 0
-	};
 	void __iomem *reg = syscon + S31_MODEM_CLK_CONF1;
 	const u32 bb = 0x5ff;
 	u32 held = bb, word, mask;
@@ -661,8 +658,7 @@ static int s31_wifi_fe_bench(struct device *dev, struct s31_icg_bench *b,
 
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if (system_state != SYSTEM_SCHEDULING || IS_ENABLED(CONFIG_IIO) ||
-	    !b->adc || b->sar_clk != 0x40000004 || b->sar_date != S31_ADC_DATE_ID ||
-	    memcmp(b->sar_words, sar_baseline, sizeof(sar_baseline)) ||
+	    !s31_fe_sar_baseline(b) ||
 	    !s31_gate_policy(b, syscon, lpcon, target) ||
 	    readl(syscon + S31_MODEM_RST_CONF) || readl(reg) != bb)
 		return -EAGAIN;
@@ -951,6 +947,180 @@ static bool s31_icg_lp_reg(struct device *dev, unsigned int reg)
 	return reg == 0x20;
 }
 
+struct s31_prepared_bench {
+	struct s31_prepared_journal journal;
+	struct s31_cal_lease lease;
+	struct device *dev;
+	struct s31_icg_bench *b;
+	void __iomem *sys, *lp;
+	u32 ctrl, xtal, pmu_clk, pmu_power;
+};
+
+static int s31_prepared_check(struct s31_prepared_journal *j)
+{
+	struct s31_prepared_bench *p = container_of(j, struct s31_prepared_bench, journal);
+	struct s31_icg_bench *b = p->b;
+	const u32 *w = j->expected;
+	u32 state = 0, conf, ctrl, xtal;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (w[S31_PREP_SELECT])
+		state |= S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH;
+	if (system_state != SYSTEM_SCHEDULING || IS_ENABLED(CONFIG_IIO) ||
+	    s31_icg_bench_fault ||
+	    !s31_icg_bench_base_policy_conf(b, w[S31_PREP_PLL] & S31_MODEM_CONF_FIELDS) ||
+	    regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) || conf != w[S31_PREP_PLL] ||
+	    regmap_read(b->hp, S31_HP_MODEM_CTRL0, &ctrl) || ctrl != p->ctrl ||
+	    readl(b->pmu + S31_PMU_PWR_STATE) != p->pmu_power ||
+	    (readl(b->pmu + S31_PMU_CLK_STATE0) &
+	     (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)) != state ||
+	    readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != w[S31_PREP_SELECT] ||
+	    readl(b->pmu + S31_PMU_CLK_STATE3) != S31_MODEM_PLL_STATE)
+		return 0;
+
+	return readl(p->sys + 0x30) == 0x02508080 &&
+	       readl(p->lp + 0x58) == 0x02508150 &&
+	       readl(p->sys + 0x0c) == w[S31_PREP_SYS] &&
+	       readl(p->lp + 0x20) == w[S31_PREP_LP] &&
+	       readl(p->lp + 0x18) == 4 &&
+	       readl(p->sys + 0x04) == w[S31_PREP_CLK0] &&
+	       readl(p->sys + S31_MODEM_CLK_CONF1) == w[S31_PREP_CLK1] &&
+	       (!(conf & S31_MODEM_PLL_MASK) ||
+		readl(p->sys + S31_MODEM_RST_CONF) == w[S31_PREP_RESET]) &&
+	       !regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &xtal) && xtal == p->xtal &&
+	       !s31_sar_read(p->dev, b, "prepared-check", false);
+}
+
+static int s31_prepared_write(struct s31_prepared_journal *j,
+			      const struct s31_prepared_step *s, u32 value)
+{
+	struct s31_prepared_bench *p = container_of(j, struct s31_prepared_bench, journal);
+	struct s31_icg_bench *b = p->b;
+
+	switch (s->word) {
+	case S31_PREP_SYS:
+	case S31_PREP_LP:
+		return s31_icg_bench_update(b, s->word == S31_PREP_SYS ?
+					    S31_ICG_SYSCON : S31_ICG_LPCON,
+					    s->mask, value & s->mask);
+	case S31_PREP_SELECT:
+		return s31_icg_select(b, value, value ? S31_PMU_STATE_ACTIVE : 0);
+	case S31_PREP_PLL:
+		return regmap_update_bits(b->hp, S31_HP_MODEM_CONF, s->mask, value & s->mask);
+	case S31_PREP_RESET:
+		return s31_wifi_bb_reset(p->dev, b, p->sys, p->lp,
+					 j->expected[S31_PREP_PLL], j->expected[S31_PREP_CLK1]);
+	case S31_PREP_CLK1:
+		writel(value, p->sys + S31_MODEM_CLK_CONF1);
+		break;
+	case S31_PREP_CLK0:
+		writel(value, p->sys + 0x04);
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int s31_prepared_take(void *ctx, enum s31_cal_resource r)
+{
+	struct s31_prepared_bench *p = ctx;
+
+	/* Local admission under the probe mutex, with no cross-firmware grant. */
+	if (r == S31_CAL_RADIO_GRANT) {
+		if (p->b->granted || !s31_prepared_check(&p->journal))
+			return -EAGAIN;
+		p->b->granted = true;
+	}
+	if (!p->b->granted)
+		return -EIO;
+	return s31_prepared_move(&p->journal, r, true);
+}
+
+static int s31_prepared_drop(void *ctx, enum s31_cal_resource r)
+{
+	struct s31_prepared_bench *p = ctx;
+	int ret;
+
+	if (!p->b->granted)
+		return -EIO;
+	ret = s31_prepared_move(&p->journal, r, false);
+	if (!ret && r == S31_CAL_RADIO_GRANT)
+		p->b->granted = false;
+	return ret;
+}
+
+/* Private boot probe only. No path to vendor execution or asynchronous RF work. */
+static int s31_prepared_verify(void *ctx)
+{
+	struct s31_prepared_bench *p = ctx;
+
+	if (!p->b->granted || p->lease.phase != S31_CAL_PREPARED ||
+	    p->lease.prefix != S31_CAL_RESOURCE_COUNT ||
+	    p->lease.last_call || p->lease.in_flight ||
+	    p->journal.verified != ARRAY_SIZE(s31_prepared_steps) ||
+	    p->journal.attempted != p->journal.verified ||
+	    p->journal.expected[S31_PREP_CLK0] != (S31_CAL_CLK0_BASE | S31_CAL_SEC_APB) ||
+	    p->journal.expected[S31_PREP_CLK1] != (S31_CAL_CLK1_BASE | S31_CAL_BT_BB |
+						    S31_CAL_BT_APB))
+		return -EIO;
+	return s31_prepared_check(&p->journal) ? 1 : -EIO;
+}
+
+static int s31_prepared_run(struct device *dev, struct s31_icg_bench *b,
+			    void __iomem *sys, void __iomem *lp)
+{
+	struct s31_prepared_bench p = {
+		.dev = dev, .b = b, .sys = sys, .lp = lp,
+		.journal = {
+			.expected = { [S31_PREP_CLK0] = S31_CAL_CLK0_BASE },
+			.check = s31_prepared_check, .write = s31_prepared_write,
+		},
+	};
+	const struct s31_cal_ops ops = {
+		.ctx = &p, .take = s31_prepared_take, .drop = s31_prepared_drop,
+		/* Applicable only to this no-call bench, never a general RF predicate. */
+		.verify = s31_prepared_verify, .quiet = s31_prepared_verify,
+	};
+	struct s31_cal_handle handle;
+	int ret;
+
+	p.pmu_clk = readl(b->pmu + S31_PMU_CLK_STATE0);
+	p.pmu_power = readl(b->pmu + S31_PMU_PWR_STATE);
+	if (!s31_fe_sar_baseline(b) || !b->xtal_snapshot ||
+	    p.pmu_clk & (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH) ||
+	    regmap_read(b->hp, S31_HP_MODEM_CTRL0, &p.ctrl) ||
+	    regmap_read(b->hp, S31_HP_MODEM_CONF, &p.journal.expected[S31_PREP_PLL]) ||
+	    (p.journal.expected[S31_PREP_PLL] & S31_MODEM_CONF_FIELDS) != 0x25 ||
+	    regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &p.xtal) ||
+	    !s31_prepared_check(&p.journal))
+		return -EAGAIN;
+
+	ret = s31_cal_acquire(&p.lease, &ops, &p, &handle);
+	if (ret == -EAGAIN)
+		return ret;
+	if (ret || ops.verify(&p) != 1)
+		goto fault;
+	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
+		 p.journal.expected[S31_PREP_CLK0], p.journal.expected[S31_PREP_CLK1]);
+	msleep(50);
+	if (ops.verify(&p) != 1 || s31_cal_release(&p.lease, handle))
+		goto fault;
+
+	if (p.lease.phase != S31_CAL_IDLE || p.lease.prefix || b->granted ||
+	    p.journal.verified || p.journal.attempted || !s31_prepared_check(&p.journal))
+		goto fault;
+	dev_info(dev, "modem-prepared restored calls=0 sar-checks=%u\n", b->sar_checks);
+	return 0;
+
+fault:
+	s31_cal_fault(&p.lease);
+	s31_icg_bench_fault = true;
+	dev_err(dev, "modem-prepared fault prefix=%u attempted=%u verified=%u; retaining clocks\n",
+		p.lease.prefix, p.journal.attempted, p.journal.verified);
+	return -EIO;
+}
+
 /*
  * The policy regmaps allow only two words. The optional selector test
  * also writes three exact PMU registers. Named devm resources exclude
@@ -1043,6 +1213,12 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 	ret = s31_sar_prepare(pdev, &b);
 	if (ret)
 		goto out;
+
+	/* The prepared dwell needs no transaction on the shared analog master. */
+	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
+		ret = s31_prepared_run(dev, &b, syscon, lpcon);
+		goto out;
+	}
 
 	if (of_property_present(dev->of_node, "esp,modem-ana-read-bench")) {
 		b.ana = esp32s31_wifi_map_snapshot(pdev, "modem-ana",
@@ -1184,6 +1360,13 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench") &&
+	    (system_state != SYSTEM_SCHEDULING || IS_ENABLED(CONFIG_IIO) ||
+	     !of_property_present(dev->of_node, "esp,modem-cal-clock-bench") ||
+	     !of_property_present(dev->of_node, "esp,modem-xtal-snapshot") ||
+	     of_property_present(dev->of_node, "esp,modem-ana-read-bench")))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-xtal-snapshot") &&
 	    !of_property_present(dev->of_node, "esp,modem-sar-snapshot"))
