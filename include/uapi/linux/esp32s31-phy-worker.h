@@ -26,4 +26,6 @@
 
 #define S31_PHY_WORKER_CLOCK_PREFLIGHT	_IO(0xb7, 12)
 
+#define S31_PHY_WORKER_FE_CLOCK	_IO(0xb7, 13)
+
 #endif

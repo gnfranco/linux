@@ -47,6 +47,7 @@
 #define S31_RUNTIME_WORKER_XTAL_DT "esp,phy-xtal"
 #define S31_RUNTIME_PREFIX_DT "esp,phy-rf-prefix"
 #define S31_RUNTIME_CLOCK_DT "esp,phy-clock-audit"
+#define S31_RUNTIME_FE_CLOCK_DT "esp,phy-fe-clock"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -108,7 +109,7 @@ struct s31_icg_bench {
 	bool xtal_snapshot, pau_snapshot;
 	struct regmap *lp_aon;
 	void __iomem *lp_peri, *adc, *ana;
-	void __iomem *lp_sys, *pau, *lp_pwr, *fe;
+	void __iomem *lp_sys, *pau, *lp_pwr, *fe, *bb80;
 	u32 sar_clk, sar_date, sar_words[10];
 };
 
@@ -116,7 +117,7 @@ struct s31_phy_worker {
 	struct pid *tgid;
 	u64 generation;
 	bool started, bb_read, bb_written, fe_read, ana_idle, xtal_read, xtal_written;
-	bool rf_read, rf_written, clock_seen;
+	bool rf_read, rf_written, clock_seen, fe_clock_seen;
 	u32 bb_value;
 };
 
@@ -1035,6 +1036,8 @@ struct s31_prepared_bench {
 	bool worker_freq, worker_xtal, worker_xtal_checked;
 	bool worker_rf, worker_rf_attempted;
 	bool worker_clock, worker_clock_seen;
+	bool worker_fe_clock, worker_fe_clock_attempted;
+	u32 worker_bb80;
 	u32 worker_clock_saved[5];
 	u32 worker_rf_saved;
 	struct device *dev;
@@ -1727,7 +1730,8 @@ static int s31_runtime_clock_quiet(void *ctx)
 	/* No vendor entry exists in this profile, including partial prefixes. */
 	return !l->last_call && !l->in_flight && !p->worker_fe_stage &&
 	       !p->worker_freq_stage && !p->worker_xtal_checked &&
-	       !p->worker_rf_attempted && !p->worker_clock_seen && p->b->granted &&
+	       !p->worker_rf_attempted && !p->worker_clock_seen &&
+	       !p->worker_fe_clock_attempted && p->b->granted &&
 	       p->journal.attempted == p->journal.verified &&
 	       s31_runtime_clock_check(&p->journal);
 }
@@ -2055,16 +2059,20 @@ static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample)
 {
 	unsigned int i;
 	u32 second[5];
+	u32 expected = p->worker_rf_saved | BIT(2);
+
+	if (p->worker_fe_clock_attempted)
+		expected |= BIT(1);
 
 	if (!p->worker_rf_attempted ||
-	    s31_worker_rf_check(p, p->worker_rf_saved | BIT(2)))
+	    s31_worker_rf_check(p, expected))
 		return -EIO;
 	sample[0] = readl(p->b->fe + 0x400);
 	sample[1] = readl(p->b->fe + 0x800);
 	sample[2] = readl(p->b->pmu + 0x1c);
 	sample[3] = readl(p->b->ana + 0x18);
 	sample[4] = readl(p->b->pmu + 0x208);
-	if (s31_worker_rf_check(p, p->worker_rf_saved | BIT(2)))
+	if (s31_worker_rf_check(p, expected))
 		return -EIO;
 	second[0] = readl(p->b->fe + 0x400);
 	second[1] = readl(p->b->fe + 0x800);
@@ -2074,7 +2082,79 @@ static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample)
 	for (i = 0; i < ARRAY_SIZE(second); i++)
 		if (sample[i] == U32_MAX || sample[i] != second[i])
 			return -EIO;
-	return s31_worker_rf_check(p, p->worker_rf_saved | BIT(2));
+	return s31_worker_rf_check(p, expected);
+}
+
+/*
+ * Isolate the FE clock bit from the undocumented BB and PMU stores.
+ * Retention metadata identifies BB+0x80, not its write semantics.
+ * Observe only; never write the BB word or the PMU low bits.
+ */
+static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb)
+{
+	u32 clock[5], expected[5];
+
+	if (!p->worker_clock_seen || !p->b->bb80 ||
+	    s31_worker_clock_sample(p, clock))
+		return -EIO;
+	memcpy(expected, p->worker_clock_saved, sizeof(expected));
+	if (p->worker_fe_clock_attempted)
+		expected[1] |= BIT(1);
+	if (memcmp(clock, expected, sizeof(clock)) ||
+	    !(readl(p->sys + 0x14) & BIT(10)))
+		return -EIO;
+	*bb = readl(p->b->bb80);
+	if (*bb != readl(p->b->bb80) ||
+	    !(readl(p->sys + 0x14) & BIT(10)) || s31_runtime_verify(p->runtime))
+		return -EIO;
+	return 0;
+}
+
+static int s31_worker_fe_clock_start(struct s31_prepared_bench *p)
+{
+	u32 bb;
+
+	if (p->worker_clock_saved[0] != 0x187 ||
+	    p->worker_clock_saved[1] != 5 ||
+	    p->worker_clock_saved[2] != 0x5dc00000 ||
+	    p->worker_clock_saved[3] != 0x2100e408 ||
+	    p->worker_clock_saved[4] != 0x40000000 ||
+	    s31_worker_fe_clock_check(p, &bb))
+		return -EIO;
+	if (s31_runtime_now_ms(p) >= p->runtime->deadline_ms)
+		return -ESTALE;
+	p->worker_bb80 = bb;
+	dev_info(p->dev, "modem-worker bb80 generation=%llu word=%08x writes=0\n",
+		 p->runtime->session.lease.live.generation, bb);
+	/* All-ones can be a real value or an inaccessible bus response. */
+	if (bb == U32_MAX)
+		return -EOPNOTSUPP;
+	p->worker_fe_clock_attempted = true;
+	writel(7, p->b->fe + 0x800);
+	if (s31_worker_fe_clock_check(p, &bb) || bb != p->worker_bb80)
+		return -EIO;
+	dev_info(p->dev, "modem-worker fe-clock generation=%llu word=00000007 restore=0\n",
+		 p->runtime->session.lease.live.generation);
+	return 0;
+}
+
+static int s31_worker_fe_clock_restore(struct s31_prepared_bench *p)
+{
+	u32 bb;
+
+	if (!p->worker_fe_clock_attempted)
+		return 0;
+	if (s31_worker_fe_clock_check(p, &bb) || bb != p->worker_bb80)
+		return -EIO;
+	writel(5, p->b->fe + 0x800);
+	p->worker_fe_clock_attempted = false;
+	if (s31_worker_fe_clock_check(p, &bb) || bb != p->worker_bb80) {
+		p->worker_fe_clock_attempted = true;
+		return -EIO;
+	}
+	dev_info(p->dev, "modem-worker fe-clock generation=%llu word=00000005 restore=1\n",
+		 p->runtime->session.lease.live.generation);
+	return 0;
 }
 
 static void s31_runtime_expiry_work(struct work_struct *work)
@@ -2097,6 +2177,10 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 			    !schedule_delayed_work(&p->expiry,
 					msecs_to_jiffies(max_t(u64, 1, r->deadline_ms - now))))
 				s31_runtime_latch(p);
+			goto out;
+		}
+		if (s31_worker_fe_clock_restore(p)) {
+			s31_runtime_latch(p);
 			goto out;
 		}
 		if (p->worker_clock_seen) {
@@ -2453,6 +2537,15 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 		}
 	}
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_FE_CLOCK_DT)) {
+		b.bb80 = esp32s31_wifi_map_snapshot(pdev, claims, "bb-clock-observe",
+						    0x20107c80, 4);
+		if (IS_ERR(b.bb80)) {
+			ret = PTR_ERR(b.bb80);
+			goto out;
+		}
+	}
+
 	/* The prepared dwell needs no transaction on the shared analog master. */
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
 		ret = s31_prepared_run(dev, claims, &b, syscon, lpcon);
@@ -2593,6 +2686,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_FE_CLOCK_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_CLOCK_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_CLOCK_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_PREFIX_DT))
 		return -EINVAL;
@@ -3592,6 +3689,27 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			 p->worker_clock_saved[4]);
 		ret = 0;
 		break;
+	case S31_PHY_WORKER_FE_CLOCK:
+		ret = -ENOTTY;
+		if (!p->worker_fe_clock)
+			break;
+		ret = -ESTALE;
+		if (!w->started || r->session.lease.phase != S31_CAL_PREPARED ||
+		    r->session.lease.live.generation != w->generation ||
+		    s31_runtime_now_ms(p) >= r->deadline_ms)
+			break;
+		ret = -EINVAL;
+		if (!w->clock_seen || !p->worker_clock_seen)
+			break;
+		ret = -EALREADY;
+		if (w->fe_clock_seen || p->worker_fe_clock_attempted)
+			break;
+		ret = s31_worker_fe_clock_start(p);
+		if (ret == -EIO)
+			goto fault;
+		if (!ret)
+			w->fe_clock_seen = true;
+		break;
 	default:
 		ret = -ENOTTY;
 	}
@@ -3635,6 +3753,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	mutex_lock(&s31_icg_bench_lock);
 	p->worker_rf = of_property_present(np, S31_RUNTIME_PREFIX_DT);
 	p->worker_clock = of_property_present(np, S31_RUNTIME_CLOCK_DT);
+	p->worker_fe_clock = of_property_present(np, S31_RUNTIME_FE_CLOCK_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
