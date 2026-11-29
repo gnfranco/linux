@@ -51,6 +51,7 @@
 #define S31_RUNTIME_CLOCK_PAIR_DT "esp,phy-clk-pair"
 #define S31_RUNTIME_BIAS_READ_DT "esp,phy-bias-read"
 #define S31_RUNTIME_BIAS_TEST_DT "esp,phy-bias-test"
+#define S31_RUNTIME_BIAS_BIT1_DT "esp,phy-bias-bit1"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -121,7 +122,7 @@ struct s31_phy_worker {
 	u64 generation;
 	bool started, bb_read, bb_written, fe_read, ana_idle, xtal_read, xtal_written;
 	bool rf_read, rf_written, clock_seen, fe_clock_seen, clock_pair_seen;
-	bool bias_read_seen, bias_test_seen;
+	bool bias_read_seen, bias_test_seen, bias_bit1_seen;
 	u32 bb_value;
 };
 
@@ -1042,7 +1043,8 @@ struct s31_prepared_bench {
 	bool worker_clock, worker_clock_seen;
 	bool worker_fe_clock, worker_fe_clock_attempted;
 	bool worker_clock_pair, worker_data_attempted, worker_bb80_attempted;
-	bool worker_bias_read, worker_bias_test;
+	bool worker_bias_read, worker_bias_test, worker_bias_bit1;
+	bool worker_bias_bit1_attempted;
 	u32 worker_bb80;
 	u32 worker_clock_saved[5];
 	u32 worker_rf_saved;
@@ -1738,7 +1740,8 @@ static int s31_runtime_clock_quiet(void *ctx)
 	       !p->worker_freq_stage && !p->worker_xtal_checked &&
 	       !p->worker_rf_attempted && !p->worker_clock_seen &&
 	       !p->worker_fe_clock_attempted && !p->worker_data_attempted &&
-	       !p->worker_bb80_attempted && p->b->granted &&
+	       !p->worker_bb80_attempted && !p->worker_bias_bit1_attempted &&
+	       p->b->granted &&
 	       p->journal.attempted == p->journal.verified &&
 	       s31_runtime_clock_check(&p->journal);
 }
@@ -1747,6 +1750,8 @@ static void s31_runtime_latch(struct s31_prepared_bench *p)
 {
 	s31_cal_fault(&p->runtime->session.lease);
 	s31_icg_bench_fault = true;
+	if (p->worker_bias_bit1_attempted)
+		dev_err(p->dev, "modem-worker bias-bit1 change attempted; restoration unverified\n");
 	dev_err(p->dev, "modem-runtime fault; owner pinned\n");
 }
 
@@ -1961,7 +1966,10 @@ static const u32 s31_freq_states[] = {
 	0, 0, BIT(18), BIT(31) | BIT(18), BIT(31),
 };
 
-static int s31_worker_freq_check(struct s31_prepared_bench *p, unsigned int stage)
+static int s31_worker_bias_sample(struct s31_prepared_bench *p, const u32 *expected);
+
+static int s31_worker_freq_check(struct s31_prepared_bench *p, unsigned int stage,
+				 const u32 *ana_expected)
 {
 	u32 fe[3], ana[S31_ANA_OBS_COUNT];
 
@@ -1970,8 +1978,9 @@ static int s31_worker_freq_check(struct s31_prepared_bench *p, unsigned int stag
 	    p->held_fe[2] != s31_fe_states[0] ||
 	    s31_runtime_fe_sample(p, fe) ||
 	    fe[0] != s31_freq_states[stage] || fe[1] || fe[2] != s31_fe_states[2] ||
-	    s31_prepared_ana_sample(p, ana) ||
-	    memcmp(ana, p->held_ana, sizeof(ana)) ||
+	    (ana_expected ?
+	     s31_worker_bias_sample(p, ana_expected) :
+	     (s31_prepared_ana_sample(p, ana) || memcmp(ana, p->held_ana, sizeof(ana)))) ||
 	    readl(p->sys + 0x18) || readl(p->sys + 0x18) ||
 	    s31_runtime_verify(p->runtime))
 		return -EIO;
@@ -1989,7 +1998,7 @@ static int s31_worker_freq_step(struct s31_prepared_bench *p, unsigned int next,
 	    (restoring && !((old == 3 && next == 4) ||
 			    ((old == 1 || old == 2 || old == 4) && next == 0))))
 		return -EINVAL;
-	if (s31_worker_freq_check(p, old))
+	if (s31_worker_freq_check(p, old, NULL))
 		return -EIO;
 	if (!restoring && s31_runtime_now_ms(p) >= p->runtime->deadline_ms)
 		return -ESTALE;
@@ -1997,7 +2006,7 @@ static int s31_worker_freq_step(struct s31_prepared_bench *p, unsigned int next,
 	p->worker_freq_stage = next ?: old;
 	writel(s31_freq_states[next], p->b->fe + 0x1c);
 	udelay(2);
-	if (s31_worker_freq_check(p, next))
+	if (s31_worker_freq_check(p, next, NULL))
 		return -EIO;
 	p->worker_freq_stage = next;
 	dev_info(p->dev, "modem-worker freq-step generation=%llu old=%u next=%u word=%08x restore=%u\n",
@@ -2018,10 +2027,11 @@ static int s31_worker_freq_restore(struct s31_prepared_bench *p)
 /* Only the documented 40MHz reset value is admitted. No change
  * to crystal frequency, divider, or unrelated/reserved bits.
  */
-static int s31_worker_xtal_check(struct s31_prepared_bench *p)
+static int s31_worker_xtal_check(struct s31_prepared_bench *p,
+				 const u32 *ana_expected)
 {
 	if ((p->xtal & S31_LP_XTAL_MHZ) != 40 ||
-	    s31_worker_freq_check(p, 3) ||
+	    s31_worker_freq_check(p, 3, ana_expected) ||
 	    readl(p->lp + 0x28) != 39 || readl(p->lp + 0x28) != 39 ||
 	    s31_runtime_verify(p->runtime))
 		return -EIO;
@@ -2031,9 +2041,10 @@ static int s31_worker_xtal_check(struct s31_prepared_bench *p)
 /* Only the vendor entry's bit2 prefix, with TX/RX still forced off.
  * RF initialization itself is NOT granted by this profile.
  */
-static int s31_worker_rf_check(struct s31_prepared_bench *p, u32 expected)
+static int s31_worker_rf_check(struct s31_prepared_bench *p, u32 expected,
+			       const u32 *ana_expected)
 {
-	if (!p->worker_xtal_checked || s31_worker_xtal_check(p) ||
+	if (!p->worker_xtal_checked || s31_worker_xtal_check(p, ana_expected) ||
 	    readl(p->b->fe + 0x800) != expected ||
 	    readl(p->b->fe + 0x800) != expected ||
 	    s31_runtime_verify(p->runtime))
@@ -2047,10 +2058,10 @@ static int s31_worker_rf_restore(struct s31_prepared_bench *p)
 
 	if (!p->worker_rf_attempted)
 		return 0;
-	if (s31_worker_rf_check(p, saved | BIT(2)))
+	if (s31_worker_rf_check(p, saved | BIT(2), NULL))
 		return -EIO;
 	writel(saved, p->b->fe + 0x800);
-	if (s31_worker_rf_check(p, saved))
+	if (s31_worker_rf_check(p, saved, NULL))
 		return -EIO;
 	p->worker_rf_attempted = false;
 	dev_info(p->dev, "modem-worker rf-prefix generation=%llu word=%08x restore=1\n",
@@ -2062,7 +2073,8 @@ static int s31_worker_rf_restore(struct s31_prepared_bench *p)
  * target 0x20107c80 remains unclaimed and untouched.
  * No clock opening or BBPLL mode write is admitted here.
  */
-static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample)
+static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample,
+				   const u32 *ana_expected)
 {
 	unsigned int i;
 	u32 second[5];
@@ -2072,14 +2084,14 @@ static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample)
 		expected |= BIT(1);
 
 	if (!p->worker_rf_attempted ||
-	    s31_worker_rf_check(p, expected))
+	    s31_worker_rf_check(p, expected, ana_expected))
 		return -EIO;
 	sample[0] = readl(p->b->fe + 0x400);
 	sample[1] = readl(p->b->fe + 0x800);
 	sample[2] = readl(p->b->pmu + 0x1c);
 	sample[3] = readl(p->b->ana + 0x18);
 	sample[4] = readl(p->b->pmu + 0x208);
-	if (s31_worker_rf_check(p, expected))
+	if (s31_worker_rf_check(p, expected, ana_expected))
 		return -EIO;
 	second[0] = readl(p->b->fe + 0x400);
 	second[1] = readl(p->b->fe + 0x800);
@@ -2089,7 +2101,7 @@ static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample)
 	for (i = 0; i < ARRAY_SIZE(second); i++)
 		if (sample[i] == U32_MAX || sample[i] != second[i])
 			return -EIO;
-	return s31_worker_rf_check(p, expected);
+	return s31_worker_rf_check(p, expected, ana_expected);
 }
 
 /*
@@ -2097,12 +2109,13 @@ static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample)
  * Retention metadata identifies BB+0x80, not its write semantics.
  * Observe only; never write the BB word or the PMU low bits.
  */
-static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb)
+static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb,
+				     const u32 *ana_expected)
 {
 	u32 clock[5], expected[5];
 
 	if (!p->worker_clock_seen || !p->b->bb80 ||
-	    s31_worker_clock_sample(p, clock))
+	    s31_worker_clock_sample(p, clock, ana_expected))
 		return -EIO;
 	memcpy(expected, p->worker_clock_saved, sizeof(expected));
 	if (p->worker_fe_clock_attempted)
@@ -2128,7 +2141,7 @@ static int s31_worker_fe_clock_start(struct s31_prepared_bench *p)
 	    p->worker_clock_saved[2] != 0x5dc00000 ||
 	    p->worker_clock_saved[3] != 0x2100e408 ||
 	    p->worker_clock_saved[4] != 0x40000000 ||
-	    s31_worker_fe_clock_check(p, &bb))
+	    s31_worker_fe_clock_check(p, &bb, NULL))
 		return -EIO;
 	if (s31_runtime_now_ms(p) >= p->runtime->deadline_ms)
 		return -ESTALE;
@@ -2140,7 +2153,7 @@ static int s31_worker_fe_clock_start(struct s31_prepared_bench *p)
 		return -EOPNOTSUPP;
 	p->worker_fe_clock_attempted = true;
 	writel(7, p->b->fe + 0x800);
-	if (s31_worker_fe_clock_check(p, &bb) || bb != p->worker_bb80)
+	if (s31_worker_fe_clock_check(p, &bb, NULL) || bb != p->worker_bb80)
 		return -EIO;
 	dev_info(p->dev, "modem-worker fe-clock generation=%llu word=00000007 restore=0\n",
 		 p->runtime->session.lease.live.generation);
@@ -2153,11 +2166,11 @@ static int s31_worker_fe_clock_restore(struct s31_prepared_bench *p)
 
 	if (!p->worker_fe_clock_attempted)
 		return 0;
-	if (s31_worker_fe_clock_check(p, &bb) || bb != p->worker_bb80)
+	if (s31_worker_fe_clock_check(p, &bb, NULL) || bb != p->worker_bb80)
 		return -EIO;
 	writel(5, p->b->fe + 0x800);
 	p->worker_fe_clock_attempted = false;
-	if (s31_worker_fe_clock_check(p, &bb) || bb != p->worker_bb80) {
+	if (s31_worker_fe_clock_check(p, &bb, NULL) || bb != p->worker_bb80) {
 		p->worker_fe_clock_attempted = true;
 		return -EIO;
 	}
@@ -2177,14 +2190,14 @@ static int s31_worker_clock_pair_start(struct s31_prepared_bench *p)
 	u32 bb;
 
 	if (!p->worker_fe_clock_attempted || p->worker_bb80 ||
-	    s31_worker_fe_clock_check(p, &bb) || bb)
+	    s31_worker_fe_clock_check(p, &bb, NULL) || bb)
 		return -EIO;
 	if (s31_runtime_now_ms(p) >= p->runtime->deadline_ms)
 		return -ESTALE;
 
 	p->worker_data_attempted = true;
 	writel(0x1e7, p->b->fe + 0x400);
-	if (s31_worker_fe_clock_check(p, &bb) || bb)
+	if (s31_worker_fe_clock_check(p, &bb, NULL) || bb)
 		return -EIO;
 	dev_info(p->dev, "modem-worker fe-data generation=%llu word=000001e7 restore=0\n",
 		 p->runtime->session.lease.live.generation);
@@ -2193,7 +2206,7 @@ static int s31_worker_clock_pair_start(struct s31_prepared_bench *p)
 
 	p->worker_bb80_attempted = true;
 	writel(U32_MAX, p->b->bb80);
-	if (s31_worker_fe_clock_check(p, &bb))
+	if (s31_worker_fe_clock_check(p, &bb, NULL))
 		return -EIO;
 	/*
 	 * ECO0 first trial read back 0x3fffffff after the vendor
@@ -2214,13 +2227,13 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 	if (!p->worker_data_attempted && !p->worker_bb80_attempted)
 		return 0;
 	if (!p->worker_data_attempted || !p->worker_fe_clock_attempted ||
-	    s31_worker_fe_clock_check(p, &bb) ||
+	    s31_worker_fe_clock_check(p, &bb, NULL) ||
 	    bb != (p->worker_bb80_attempted ? 0x3fffffff : 0))
 		return -EIO;
 
 	if (p->worker_bb80_attempted) {
 		writel(0, p->b->bb80);
-		if (s31_worker_fe_clock_check(p, &bb) || bb)
+		if (s31_worker_fe_clock_check(p, &bb, NULL) || bb)
 			return -EIO;
 		p->worker_bb80_attempted = false;
 		dev_info(p->dev, "modem-worker bb-pair generation=%llu readback=00000000 restore=1\n",
@@ -2228,7 +2241,7 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 	}
 	writel(0x187, p->b->fe + 0x400);
 	p->worker_data_attempted = false;
-	if (s31_worker_fe_clock_check(p, &bb) || bb) {
+	if (s31_worker_fe_clock_check(p, &bb, NULL) || bb) {
 		p->worker_data_attempted = true;
 		return -EIO;
 	}
@@ -2264,7 +2277,20 @@ static int s31_worker_bias_sample(struct s31_prepared_bench *p, const u32 *expec
 	return memcmp(sample, expected, sizeof(sample)) ? -EIO : 0;
 }
 
-static int s31_worker_bias_run(struct s31_prepared_bench *p, bool trial)
+static int s31_worker_bias_check(struct s31_prepared_bench *p,
+				 const u32 *expected, bool bit1)
+{
+	u32 bb;
+
+	if (!bit1)
+		return s31_worker_bias_sample(p, expected);
+
+	/* The full path checks the live selector and latch against this step. */
+	return s31_worker_fe_clock_check(p, &bb, expected) || bb != 0x3fffffff ?
+		-EIO : 0;
+}
+
+static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 {
 	static const u32 reads[] = {
 		0x006a, 0x006a, 0x016a, 0x016a, S31_ANA_BBPLL_STATUS,
@@ -2278,21 +2304,33 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, bool trial)
 		0x006a, 0x006a, 0x016a, 0x016a,
 		S31_ANA_BBPLL_STATUS,
 	};
-	const u32 *commands = trial ? tests : reads;
-	unsigned int count = trial ? ARRAY_SIZE(tests) : ARRAY_SIZE(reads);
-	u64 margin = trial ? (ARRAY_SIZE(tests) + 1) * (S31_BIAS_POLL_US / 1000) :
+	static const u32 bit1_tests[] = {
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_WR | 0x007f016a,
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_WR | 0x0077016a,
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_BBPLL_STATUS,
+	};
+	bool bit1 = cmd == S31_PHY_WORKER_BIAS_BIT1;
+	bool trial = cmd != S31_PHY_WORKER_BIAS_READ;
+	const u32 *commands = bit1 ? bit1_tests : trial ? tests : reads;
+	unsigned int count = bit1 ? ARRAY_SIZE(bit1_tests) :
+			     trial ? ARRAY_SIZE(tests) : ARRAY_SIZE(reads);
+	u64 margin = trial ? (count + 1) * (S31_BIAS_POLL_US / 1000) :
 			     S31_BIAS_MARGIN_MS;
 	void __iomem *ana = p->b->ana;
 	u32 expected[S31_ANA_OBS_COUNT], status, bb, results[4];
+	u32 reg1_data = 0x00770000;
 	unsigned int i;
 
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if (!s31_runtime_ana_reference(p->held_ana) ||
-	    s31_worker_fe_clock_check(p, &bb) || bb != 0x3fffffff)
+	    (!bit1 && (s31_worker_fe_clock_check(p, &bb, NULL) || bb != 0x3fffffff)))
 		return -EIO;
 
 	memcpy(expected, p->held_ana, sizeof(expected));
-	if (s31_worker_bias_sample(p, expected))
+	if (s31_worker_bias_check(p, expected, bit1))
 		return -EIO;
 	if (!s31_worker_bias_time(p, margin))
 		return -ESTALE;
@@ -2303,29 +2341,35 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, bool trial)
 	for (i = 0; i < count; i++) {
 		u32 command = commands[i];
 		bool write = command & S31_ANA_WR;
+		u32 read_data = command == 0x016a ? reg1_data : 0x00770000;
 		u32 echo_mask = write ? U32_MAX : ~S31_ANA_RESULT_DATA;
 		u64 poll_ms = S31_BIAS_POLL_US / 1000;
 		ktime_t timeout;
 
 		/* Before a slave store, budget for all remaining verification. */
-		if (write)
+		if (write || (bit1 && p->worker_bias_bit1_attempted))
 			poll_ms *= count - i + 1;
 
 		if (command == S31_ANA_BBPLL_STATUS) {
-			if (!s31_worker_bias_time(p, 0))
+			if (!s31_worker_bias_time(p, bit1 ? poll_ms : 0))
 				return -EIO;
 			expected[S31_ANA_OBS_CFG] = 0x2d;
 			writel(0x2d, ana + S31_ANA_CONF1);
-			if (s31_worker_bias_sample(p, expected) ||
+			if (s31_worker_bias_check(p, expected, bit1) ||
 			    !s31_worker_bias_time(p, 0))
 				return -EIO;
 			expected[S31_ANA_OBS_CFG] = 0xff7d;
 			writel(0xff7d, ana + S31_ANA_CONF1);
 		}
 
-		if (s31_worker_bias_sample(p, expected) ||
+		if (s31_worker_bias_check(p, expected, bit1) ||
 		    !s31_worker_bias_time(p, poll_ms))
 			return -EIO;
+		if (bit1 && write) {
+			/* Keep this set through any unknown completion or failed inverse. */
+			p->worker_bias_bit1_attempted = true;
+			reg1_data = command & S31_ANA_RESULT_DATA;
+		}
 		timeout = ktime_add_us(ktime_get(), S31_BIAS_POLL_US);
 		writel(command, ana + 4);
 		if (readl_poll_timeout(ana + 4, status, !(status & S31_ANA_BUSY),
@@ -2342,14 +2386,14 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, bool trial)
 		}
 
 		expected[S31_ANA_OBS_CTRL1] = status;
-		if (s31_worker_bias_sample(p, expected) ||
+		if (s31_worker_bias_check(p, expected, bit1) ||
 		    !s31_worker_bias_time(p, 0))
 			return -EIO;
 		if (trial) {
 			if (command != S31_ANA_BBPLL_STATUS &&
-			    !write && status != (command | 0x00770000)) {
+			    !write && status != (command | read_data)) {
 				dev_err(p->dev, "modem-worker bias-test step=%u status=%08x expected=%08x\n",
-					i, status, command | 0x00770000);
+					i, status, command | read_data);
 				return -EIO;
 			}
 		} else if (i < ARRAY_SIZE(results)) {
@@ -2364,11 +2408,17 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, bool trial)
 		return -EIO;
 	expected[S31_ANA_OBS_CFG] = 0x2d;
 	writel(0x2d, ana + S31_ANA_CONF1);
-	if (s31_worker_bias_sample(p, expected) || !s31_worker_bias_time(p, 0))
+	if (s31_worker_bias_check(p, expected, bit1) || !s31_worker_bias_time(p, 0))
 		return -EIO;
 
 	/* CTRL1 is a command latch. Keep the qualified observation only. */
 	p->held_ana[S31_ANA_OBS_CTRL1] = status;
+	if (bit1) {
+		p->worker_bias_bit1_attempted = false;
+		dev_info(p->dev, "modem-worker bias-bit1 generation=%llu reg0=77 reg1=7f,77 ctrl1=%08x\n",
+			 p->runtime->session.lease.live.generation, status);
+		return 0;
+	}
 	if (trial) {
 		dev_info(p->dev, "modem-worker bias-test generation=%llu reg0=77 reg1=77 ctrl1=%08x\n",
 			 p->runtime->session.lease.live.generation, status);
@@ -2391,6 +2441,10 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 	mutex_lock(&s31_icg_bench_lock);
 	if (r->closed || s31_icg_bench_fault)
 		goto out;
+	if (p->worker_bias_bit1_attempted) {
+		s31_runtime_latch(p);
+		goto out;
+	}
 	if (p->worker_fe_stage) {
 		/* Do not reverse early, while the authorized worker can continue. */
 		u64 now = s31_runtime_now_ms(p);
@@ -2409,7 +2463,7 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 		if (p->worker_clock_seen) {
 			u32 clock[5];
 
-			if (s31_worker_clock_sample(p, clock) ||
+			if (s31_worker_clock_sample(p, clock, NULL) ||
 			    memcmp(clock, p->worker_clock_saved, sizeof(clock))) {
 				s31_runtime_latch(p);
 				goto out;
@@ -2421,7 +2475,7 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 			goto out;
 		}
 		if (p->worker_xtal_checked) {
-			if (s31_worker_xtal_check(p)) {
+			if (s31_worker_xtal_check(p, NULL)) {
 				s31_runtime_latch(p);
 				goto out;
 			}
@@ -3786,7 +3840,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			/* ROM reset writes only on BUSY. Never reset a busy
 			 * master in this experiment; quarantine instead.
 			 */
-			ret = s31_worker_freq_check(p, 3);
+			ret = s31_worker_freq_check(p, 3, NULL);
 			if (!ret && s31_runtime_now_ms(p) >= r->deadline_ms)
 				ret = -ESTALE;
 			if (!ret) {
@@ -3819,7 +3873,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		    (cmd == S31_PHY_WORKER_SET_XTAL && w->xtal_written))
 			break;
 		ret = -EIO;
-		if (s31_worker_xtal_check(p))
+		if (s31_worker_xtal_check(p, NULL))
 			goto fault;
 		if (s31_runtime_now_ms(p) >= r->deadline_ms) {
 			ret = -ESTALE;
@@ -3831,7 +3885,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		} else {
 			p->worker_xtal_checked = true;
 			writel(39, p->lp + 0x28);
-			if (s31_worker_xtal_check(p))
+			if (s31_worker_xtal_check(p, NULL))
 				goto fault;
 			w->xtal_written = true;
 		}
@@ -3860,12 +3914,12 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		    (cmd == S31_PHY_WORKER_SET_RF && w->rf_written))
 			break;
 		ret = -EIO;
-		if (s31_worker_xtal_check(p))
+		if (s31_worker_xtal_check(p, NULL))
 			goto fault;
 		if (cmd == S31_PHY_WORKER_READ_RF) {
 			value = readl(p->b->fe + 0x800);
 			if (value == U32_MAX || (value & BIT(2)) ||
-			    s31_worker_rf_check(p, value))
+			    s31_worker_rf_check(p, value, NULL))
 				goto fault;
 			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
 				ret = -ESTALE;
@@ -3874,7 +3928,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			p->worker_rf_saved = value;
 			w->rf_read = true;
 		} else {
-			if (s31_worker_rf_check(p, p->worker_rf_saved))
+			if (s31_worker_rf_check(p, p->worker_rf_saved, NULL))
 				goto fault;
 			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
 				ret = -ESTALE;
@@ -3882,7 +3936,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			}
 			p->worker_rf_attempted = true;
 			writel(requested, p->b->fe + 0x800);
-			if (s31_worker_rf_check(p, requested))
+			if (s31_worker_rf_check(p, requested, NULL))
 				goto fault;
 			w->rf_written = true;
 			dev_info(p->dev, "modem-worker rf-prefix generation=%llu word=%08x restore=0\n",
@@ -3906,7 +3960,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		if (w->clock_seen)
 			break;
 		ret = -EIO;
-		if (s31_worker_clock_sample(p, p->worker_clock_saved))
+		if (s31_worker_clock_sample(p, p->worker_clock_saved, NULL))
 			goto fault;
 		if (s31_runtime_now_ms(p) >= r->deadline_ms) {
 			ret = -ESTALE;
@@ -3963,12 +4017,17 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		if (!ret)
 			w->clock_pair_seen = true;
 		break;
+	case S31_PHY_WORKER_BIAS_BIT1:
 	case S31_PHY_WORKER_BIAS_TEST:
 	case S31_PHY_WORKER_BIAS_READ: {
+		bool bit1 = cmd == S31_PHY_WORKER_BIAS_BIT1;
 		bool trial = cmd == S31_PHY_WORKER_BIAS_TEST;
+		bool *seen = bit1 ? &w->bias_bit1_seen :
+			     trial ? &w->bias_test_seen : &w->bias_read_seen;
 
 		ret = -ENOTTY;
-		if (trial ? !p->worker_bias_test : !p->worker_bias_read)
+		if (!(bit1 ? p->worker_bias_bit1 :
+		      trial ? p->worker_bias_test : p->worker_bias_read))
 			break;
 		ret = -ESTALE;
 		if (!w->started || r->session.lease.phase != S31_CAL_PREPARED ||
@@ -3978,20 +4037,16 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		ret = -EINVAL;
 		if (!w->clock_pair_seen || !p->worker_data_attempted ||
 		    !p->worker_bb80_attempted || !p->worker_fe_clock_attempted ||
-		    (trial && !w->bias_read_seen))
+		    (trial && !w->bias_read_seen) || (bit1 && !w->bias_test_seen))
 			break;
 		ret = -EALREADY;
-		if (trial ? w->bias_test_seen : w->bias_read_seen)
+		if (*seen)
 			break;
-		ret = s31_worker_bias_run(p, trial);
+		ret = s31_worker_bias_run(p, cmd);
 		if (ret == -EIO)
 			goto fault;
-		if (!ret) {
-			if (trial)
-				w->bias_test_seen = true;
-			else
-				w->bias_read_seen = true;
-		}
+		if (!ret)
+			*seen = true;
 		break;
 	}
 	default:
@@ -4028,12 +4083,13 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	struct s31_prepared_bench *p = dev_get_drvdata(claims);
 	bool bias_read = of_property_present(np, S31_RUNTIME_BIAS_READ_DT);
 	bool bias_test = of_property_present(np, S31_RUNTIME_BIAS_TEST_DT);
+	bool bias_bit1 = of_property_present(np, S31_RUNTIME_BIAS_BIT1_DT);
 	int ret;
 
 	lockdep_assert_held(&s31_owner_lock);
-	if (bias_read && bias_test)
+	if (bias_read + bias_test + bias_bit1 > 1)
 		return -EINVAL;
-	if (bias_test && !of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT))
+	if ((bias_test || bias_bit1) && !of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT))
 		return -EINVAL;
 	if (!p || !p->runtime_enabled || !p->b->fe)
 		return -EINVAL;
@@ -4045,8 +4101,9 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_clock = of_property_present(np, S31_RUNTIME_CLOCK_DT);
 	p->worker_fe_clock = of_property_present(np, S31_RUNTIME_FE_CLOCK_DT);
 	p->worker_clock_pair = of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT);
-	p->worker_bias_read = bias_read || bias_test;
-	p->worker_bias_test = bias_test;
+	p->worker_bias_read = bias_read || bias_test || bias_bit1;
+	p->worker_bias_test = bias_test || bias_bit1;
+	p->worker_bias_bit1 = bias_bit1;
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
