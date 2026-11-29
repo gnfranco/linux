@@ -7,6 +7,11 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
+#include <uapi/linux/esp32s31-phy-worker.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -35,6 +40,7 @@
 #define S31_RUNTIME_HOLD_DT "esp,modem-runtime-prepared-control"
 #define S31_RUNTIME_ANA_DT "esp,modem-runtime-bbpll-read"
 #define S31_RUNTIME_FE_DT "esp,modem-runtime-fe-observe"
+#define S31_RUNTIME_WORKER_DT "esp,modem-runtime-worker-read"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -99,6 +105,18 @@ struct s31_icg_bench {
 	void __iomem *lp_sys, *pau, *lp_pwr, *fe;
 	u32 sar_clk, sar_date, sar_words[10];
 };
+
+struct s31_phy_worker {
+	struct pid *tgid;
+	u64 generation;
+	bool started;
+};
+
+/* Protected by s31_icg_bench_lock. No file contains a backend pointer. */
+static struct s31_prepared_bench *s31_worker_backend;
+static struct s31_phy_worker *s31_worker_owner;
+/* Registration serialized by s31_owner_lock. */
+static bool s31_worker_registered;
 
 static bool s31_runtime_write_allowed(struct s31_icg_bench *b);
 
@@ -2318,6 +2336,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_FE_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_FE_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_ANA_DT))
 		return -EINVAL;
@@ -2735,6 +2757,8 @@ static int s31_owner_register_pm(void)
 #endif
 }
 
+static struct miscdevice s31_worker_misc;
+
 static void s31_owner_detach(struct platform_device *pdev)
 {
 	struct device *claims = s31_owner_dev;
@@ -2746,6 +2770,7 @@ static void s31_owner_detach(struct platform_device *pdev)
 	s31_owner_bound = NULL;
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(claims);
+	s31_worker_backend = NULL;
 	if (p && p->runtime) {
 		if (s31_runtime_detach(p->runtime))
 			s31_icg_bench_fault = true;
@@ -2758,6 +2783,10 @@ static void s31_owner_detach(struct platform_device *pdev)
 		s31_handoff_restore(p);
 	if (s31_icg_bench_fault) {
 		mutex_unlock(&s31_icg_bench_lock);
+		if (s31_worker_registered) {
+			misc_deregister(&s31_worker_misc);
+			s31_worker_registered = false;
+		}
 		if (p && p->runtime_enabled)
 			cancel_delayed_work_sync(&p->expiry);
 		dev_err(claims, "prepared owner quarantined; resources pinned until reboot\n");
@@ -2766,6 +2795,10 @@ static void s31_owner_detach(struct platform_device *pdev)
 	/* Only the verified IDLE or pre-write refusal paths get here. */
 	dev_set_drvdata(claims, NULL);
 	mutex_unlock(&s31_icg_bench_lock);
+	if (s31_worker_registered) {
+		misc_deregister(&s31_worker_misc);
+		s31_worker_registered = false;
+	}
 	if (p && p->runtime_enabled)
 		cancel_delayed_work_sync(&p->expiry);
 	devres_release_group(claims, claims);
@@ -2870,19 +2903,11 @@ out:
 }
 static DEVICE_ATTR_ADMIN_RO(pau_audit);
 
-static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr,
-			       const char *buf, size_t count)
+static int s31_start_hold_locked(struct s31_prepared_bench *p)
 {
-	struct s31_prepared_bench *p;
 	int ret = -ENODEV;
 
-	if (!capable(CAP_SYS_ADMIN))
-		return -EPERM;
-	if ((count != 1 && count != 2) || buf[0] != '1' || (count == 2 && buf[1] != '\n'))
-		return -EINVAL;
-
-	mutex_lock(&s31_icg_bench_lock);
-	p = dev_get_drvdata(dev);
+	lockdep_assert_held(&s31_icg_bench_lock);
 	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed) {
 		ret = s31_runtime_start(p->runtime);
 		if (!ret && p->runtime_enabled) {
@@ -2902,12 +2927,182 @@ static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr
 			s31_runtime_latch(p);
 		p->last_start = ret;
 	}
+	return ret;
+}
+
+static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if ((count != 1 && count != 2) || buf[0] != '1' || (count == 2 && buf[1] != '\n'))
+		return -EINVAL;
+
+	mutex_lock(&s31_icg_bench_lock);
+	ret = s31_worker_owner ? -EBUSY : s31_start_hold_locked(dev_get_drvdata(dev));
 	mutex_unlock(&s31_icg_bench_lock);
 	if (ret)
 		return ret;
 	return count;
 }
 static DEVICE_ATTR_WO(hold_once);
+
+/*
+ * A single file owner, bound to its opening thread group and one
+ * PREPARED generation. No mmap, write, arbitrary register offset,
+ * vendor ticket or ability to extend the expiry. The kernel alone
+ * performs the previously qualified clock/analog operations.
+ */
+static int s31_worker_open(struct inode *inode, struct file *file)
+{
+	struct s31_phy_worker *w;
+	struct s31_prepared_bench *p;
+	int ret = -ENODEV;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	w->tgid = get_task_pid(current, PIDTYPE_TGID);
+	mutex_lock(&s31_icg_bench_lock);
+	p = s31_worker_backend;
+	if (system_state == SYSTEM_RUNNING && p && !p->runtime->closed) {
+		if (s31_icg_bench_fault) {
+			ret = -EIO;
+		} else if (s31_worker_owner || !s31_runtime_idle(p->runtime)) {
+			ret = -EBUSY;
+		} else {
+			s31_worker_owner = w;
+			file->private_data = w;
+			ret = 0;
+		}
+	}
+	mutex_unlock(&s31_icg_bench_lock);
+	if (ret) {
+		put_pid(w->tgid);
+		kfree(w);
+	}
+	return ret ?: nonseekable_open(inode, file);
+}
+
+static int s31_worker_release(struct inode *inode, struct file *file)
+{
+	struct s31_phy_worker *w = file->private_data;
+
+	mutex_lock(&s31_icg_bench_lock);
+	if (s31_worker_owner == w)
+		s31_worker_owner = NULL;
+	mutex_unlock(&s31_icg_bench_lock);
+	/* Read-only worker death cannot leave vendor work in flight.
+	 * The independent owner services the original expiry as usual.
+	 */
+	put_pid(w->tgid);
+	kfree(w);
+	return 0;
+}
+
+static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct s31_phy_worker *w = file->private_data;
+	struct s31_prepared_bench *p;
+	struct s31_runtime *r;
+	u32 value = 0;
+	long ret = -ENODEV;
+
+	if (!capable(CAP_SYS_RAWIO) || task_tgid(current) != w->tgid)
+		return -EPERM;
+	mutex_lock(&s31_icg_bench_lock);
+	p = s31_worker_backend;
+	if (!p || s31_worker_owner != w || system_state != SYSTEM_RUNNING)
+		goto out;
+	r = p->runtime;
+	if (r->closed)
+		goto out;
+	if (s31_icg_bench_fault) {
+		ret = -EIO;
+		goto out;
+	}
+	switch (cmd) {
+	case S31_PHY_WORKER_START:
+		if (w->started) {
+			ret = -EALREADY;
+			break;
+		}
+		ret = s31_start_hold_locked(p);
+		if (!ret) {
+			w->started = true;
+			w->generation = r->session.lease.live.generation;
+		}
+		break;
+	case S31_PHY_WORKER_READ_BB:
+		ret = -ESTALE;
+		if (!w->started || r->session.lease.phase != S31_CAL_PREPARED ||
+		    r->session.lease.live.generation != w->generation ||
+		    s31_runtime_now_ms(p) >= r->deadline_ms)
+			break;
+		ret = -EIO;
+		if (s31_runtime_verify(r))
+			goto fault;
+		value = readl(p->sys + 0x18);
+		if (value == U32_MAX || value != readl(p->sys + 0x18) ||
+		    s31_runtime_verify(r))
+			goto fault;
+		if (s31_runtime_now_ms(p) >= r->deadline_ms) {
+			ret = -ESTALE;
+			break;
+		}
+		dev_info(p->dev, "modem-worker read generation=%llu bb_cfg=%08x writes=0\n",
+			 w->generation, value);
+		ret = 0;
+		break;
+	default:
+		ret = -ENOTTY;
+	}
+	goto out;
+fault:
+	s31_runtime_latch(p);
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	if (!ret && cmd == S31_PHY_WORKER_READ_BB &&
+	    copy_to_user((void __user *)arg, &value, sizeof(value)))
+		ret = -EFAULT;
+	return ret;
+}
+
+static const struct file_operations s31_worker_fops = {
+	.owner = THIS_MODULE,
+	.open = s31_worker_open,
+	.release = s31_worker_release,
+	.unlocked_ioctl = s31_worker_ioctl,
+};
+
+static struct miscdevice s31_worker_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "s31-phy-worker",
+	.fops = &s31_worker_fops,
+	.mode = 0600,
+};
+
+static int s31_worker_register(struct device *claims)
+{
+	struct s31_prepared_bench *p = dev_get_drvdata(claims);
+	int ret;
+
+	lockdep_assert_held(&s31_owner_lock);
+	if (!p || !p->runtime_enabled || !p->b->fe)
+		return -EINVAL;
+	ret = misc_register(&s31_worker_misc);
+	if (ret)
+		return ret;
+	mutex_lock(&s31_icg_bench_lock);
+	s31_worker_backend = p;
+	mutex_unlock(&s31_icg_bench_lock);
+	s31_worker_registered = true;
+	return 0;
+}
 
 static ssize_t hold_status_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -3047,6 +3242,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		ret = devm_device_add_group(claims, &s31_negative_group);
 	if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
 		ret = devm_device_add_group(claims, &s31_handoff_group);
+	if (!ret && of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT))
+		ret = s31_worker_register(claims);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);
