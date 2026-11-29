@@ -24,6 +24,7 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "esp32s31-wifi-clock-lease.h"
 #include "esp32s31-wifi-runtime.h"
@@ -31,6 +32,7 @@
 #define S31_RUNTIME_NEGATIVE_DT "esp,modem-runtime-negative-control"
 #define S31_HANDOFF_OBSERVE_DT "esp,modem-handoff-observe"
 #define S31_HANDOFF_INHIBIT_DT "esp,modem-handoff-inhibit"
+#define S31_RUNTIME_HOLD_DT "esp,modem-runtime-prepared-control"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -78,7 +80,10 @@ static struct platform_device *s31_owner_bound;
 static DEFINE_MUTEX(s31_icg_bench_lock);
 static bool s31_icg_bench_fault;
 
+struct s31_prepared_bench;
+
 struct s31_icg_bench {
+	struct s31_prepared_bench *runtime_owner;
 	struct regmap *map[S31_ICG_COUNT];
 	struct regmap *hp;
 	void __iomem *pmu;
@@ -92,6 +97,8 @@ struct s31_icg_bench {
 	void __iomem *lp_sys, *pau, *lp_pwr;
 	u32 sar_clk, sar_date, sar_words[10];
 };
+
+static bool s31_runtime_write_allowed(struct s31_icg_bench *b);
 
 static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
 
@@ -335,11 +342,17 @@ static int s31_icg_select(struct s31_icg_bench *b, u32 cfg, u32 expected)
 	v = readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM);
 	if (v != 0 && v != S31_PMU_CFG_ACTIVE)
 		return -ESTALE;
+	if (!s31_runtime_write_allowed(b))
+		return -EIO;
 	writel(cfg, b->pmu + S31_PMU_ACTIVE_ICG_MODEM);
 	if (readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != cfg)
 		return -EIO;
 
+	if (!s31_runtime_write_allowed(b))
+		return -EIO;
 	writel(S31_PMU_UPDATE_MODEM, b->pmu + S31_PMU_IMM_MODEM_ICG);
+	if (!s31_runtime_write_allowed(b))
+		return -EIO;
 	writel(S31_PMU_UPDATE_SWITCH, b->pmu + S31_PMU_IMM_SLEEP_SYSCLK);
 
 	ret = readl_poll_timeout(b->pmu + S31_PMU_CLK_STATE0, v,
@@ -415,10 +428,14 @@ static int s31_wifi_bb_reset(struct device *dev, struct s31_icg_bench *b,
 		return -EAGAIN;
 
 	/* All other reset bits must remain deasserted. */
+	if (!s31_runtime_write_allowed(b))
+		goto fault;
 	writel(S31_WIFI_BB_RESET, reg);
 	asserted = readl(reg);
 	/* Always attempt deassertion of our bit, unless unrelated drift. */
 	if (asserted & ~S31_WIFI_BB_RESET)
+		goto fault;
+	if (!s31_runtime_write_allowed(b))
 		goto fault;
 	writel(0, reg);
 	restored = readl(reg);
@@ -980,6 +997,10 @@ struct s31_prepared_bench {
 	struct s31_runtime *runtime;
 	int last_start;
 	unsigned int handoff_stage;
+	bool runtime_enabled;
+	struct delayed_work expiry;
+	__u64 expiry_generation;
+	u32 *held_ana;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1072,6 +1093,9 @@ static int s31_prepared_write(struct s31_prepared_journal *j,
 	struct s31_prepared_bench *p = container_of(j, struct s31_prepared_bench, journal);
 	struct s31_icg_bench *b = p->b;
 
+	if (!s31_runtime_write_allowed(b))
+		return -EIO;
+
 	switch (s->word) {
 	case S31_PREP_SYS:
 	case S31_PREP_LP:
@@ -1103,7 +1127,7 @@ static int s31_prepared_take(void *ctx, enum s31_cal_resource r)
 
 	/* Local admission under the probe mutex, with no cross-firmware grant. */
 	if (r == S31_CAL_RADIO_GRANT) {
-		if (p->b->granted || !s31_prepared_check(&p->journal))
+		if (p->b->granted || !p->journal.check(&p->journal))
 			return -EAGAIN;
 		p->b->granted = true;
 	}
@@ -1129,17 +1153,19 @@ static int s31_prepared_drop(void *ctx, enum s31_cal_resource r)
 static int s31_prepared_verify(void *ctx)
 {
 	struct s31_prepared_bench *p = ctx;
+	struct s31_cal_lease *lease = p->runtime_enabled ?
+		&p->runtime->session.lease : &p->session.lease;
 
-	if (!p->b->granted || p->session.lease.phase != S31_CAL_PREPARED ||
-	    p->session.lease.prefix != S31_CAL_RESOURCE_COUNT ||
-	    p->session.lease.last_call || p->session.lease.in_flight ||
+	if (!p->b->granted || lease->phase != S31_CAL_PREPARED ||
+	    lease->prefix != S31_CAL_RESOURCE_COUNT ||
+	    lease->last_call || lease->in_flight ||
 	    p->journal.verified != ARRAY_SIZE(s31_prepared_steps) ||
 	    p->journal.attempted != p->journal.verified ||
 	    p->journal.expected[S31_PREP_CLK0] != (S31_CAL_CLK0_BASE | S31_CAL_SEC_APB) ||
 	    p->journal.expected[S31_PREP_CLK1] != (S31_CAL_CLK1_BASE | S31_CAL_BT_BB |
 						    S31_CAL_BT_APB))
 		return -EIO;
-	return s31_prepared_check(&p->journal) ? 1 : -EIO;
+	return p->journal.check(&p->journal) ? 1 : -EIO;
 }
 
 /*
@@ -1182,12 +1208,14 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 		[S31_ANA_OBS_ROUTE] = S31_ANA_CONF2,
 		[S31_ANA_OBS_ARB] = 0x2c,
 	};
+	struct s31_prepared_session *session = p->runtime_enabled ?
+		&p->runtime->session : &p->session;
 	void __iomem *ana = p->b->ana;
 	u32 second[S31_ANA_OBS_COUNT];
 	unsigned int i;
 
 	lockdep_assert_held(&s31_icg_bench_lock);
-	if (!ana || s31_prepared_session_verify(&p->session) ||
+	if (!ana || s31_prepared_session_verify(session) ||
 	    readl(p->b->pmu + 0x208) != 0x40000000)
 		return -EIO;
 	sample[S31_ANA_OBS_DATE] = readl(ana + S31_ANA_DATE);
@@ -1195,7 +1223,7 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 		return -EIO;
 	for (i = 1; i < ARRAY_SIZE(offsets); i++)
 		sample[i] = readl(ana + offsets[i]);
-	if (s31_prepared_session_verify(&p->session) ||
+	if (s31_prepared_session_verify(session) ||
 	    readl(p->b->pmu + 0x208) != 0x40000000)
 		return -EIO;
 	second[S31_ANA_OBS_DATE] = readl(ana + S31_ANA_DATE);
@@ -1205,7 +1233,7 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 		second[i] = readl(ana + offsets[i]);
 	if (!s31_prepared_ana_samples_match(sample, second) ||
 	    readl(p->b->pmu + 0x208) != 0x40000000 ||
-	    s31_prepared_session_verify(&p->session))
+	    s31_prepared_session_verify(session))
 		return -EIO;
 	return 0;
 }
@@ -1434,17 +1462,16 @@ static int s31_handoff_observe(struct s31_prepared_bench *p)
 #define S31_LP_SYS_CTRL_RW	(BIT(0) | GENMASK(11, 2) | GENMASK(28, 21) | BIT(31))
 #define S31_LP_PWR_OFF		0x00000040
 
-static bool s31_handoff_control(struct s31_prepared_bench *p, u32 lp_ctrl, u32 pau_ctrl)
+static bool s31_handoff_control_raw(struct s31_prepared_bench *p, u32 lp_ctrl, u32 pau_ctrl)
 {
 	struct s31_icg_bench *b = p->b;
 	struct s31_pau_sample control;
 	struct s31_lp_sample lp;
 
 	if (!b->lp_sys || !b->lp_pwr || !b->pau ||
-	    !s31_prepared_check_hw(&p->journal) ||
 	    s31_prepared_lp_sample(b, &lp) ||
 	    lp.pwr0 != 0x1ff00001 || lp.wakeup || lp.cpu_ctrl ||
-	    s31_pau_observe(p, &control) || control.ctrl != pau_ctrl ||
+	    s31_pau_read(p, &control) || control.ctrl != pau_ctrl ||
 	    control.active || control.modem || control.sleep ||
 	    control.state != 0x00802000)
 		return false;
@@ -1462,6 +1489,14 @@ static bool s31_handoff_control(struct s31_prepared_bench *p, u32 lp_ctrl, u32 p
 	       !readl(b->lp_pwr + 0x8) && !readl(b->lp_pwr + 0xc) &&
 	       !readl(b->lp_pwr + 0x10) && !readl(b->lp_pwr + 0x14) &&
 	       !readl(b->lp_pwr + 0x18);
+}
+
+static bool s31_handoff_control(struct s31_prepared_bench *p, u32 lp_ctrl, u32 pau_ctrl)
+{
+	return s31_prepared_check_hw(&p->journal) &&
+	       s31_handoff_control_raw(p, lp_ctrl, pau_ctrl) &&
+	       s31_handoff_control_raw(p, lp_ctrl, pau_ctrl) &&
+	       s31_prepared_check_hw(&p->journal);
 }
 
 static bool s31_handoff_pau_virgin(struct s31_prepared_bench *p)
@@ -1615,6 +1650,126 @@ static int s31_runtime_negative_init(struct s31_prepared_bench *p)
 	return 0;
 }
 
+/*
+ * Scope: trusted fixed boot image, no vendor call, no other modem/SAR
+ * driver, LP disabled and PAU held reset. This is a clock-only bench
+ * reservation, not the analog-master or RF ownership contract.
+ * Check independent inhibit before every write, including subwrites.
+ */
+static int s31_runtime_clock_grant(void *ctx)
+{
+	struct s31_prepared_bench *p = ctx;
+	const u32 lp = S31_LP_SYS_CTRL_BASE | S31_LP_SYS_DISABLE;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	return system_state == SYSTEM_RUNNING && p->runtime_enabled &&
+	       !p->runtime->closed && !s31_icg_bench_fault &&
+	       p->handoff_stage == 3 && s31_fe_sar_baseline(p->b) &&
+	       s31_handoff_control_raw(p, lp, S31_REGDMA_RST_EN) &&
+	       !s31_sar_read(p->dev, p->b, "runtime-grant", false) &&
+	       s31_handoff_control_raw(p, lp, S31_REGDMA_RST_EN);
+}
+
+static bool s31_runtime_write_allowed(struct s31_icg_bench *b)
+{
+	return !b->runtime_owner || s31_runtime_clock_grant(b->runtime_owner) == 1;
+}
+
+static int s31_runtime_clock_check(struct s31_prepared_journal *j)
+{
+	struct s31_prepared_bench *p = container_of(j, struct s31_prepared_bench, journal);
+
+	return s31_runtime_clock_grant(p) == 1 && s31_prepared_check_hw(j) &&
+	       s31_runtime_clock_grant(p) == 1;
+}
+
+static int s31_runtime_clock_quiet(void *ctx)
+{
+	struct s31_prepared_bench *p = ctx;
+	struct s31_cal_lease *l = &p->runtime->session.lease;
+
+	/* No vendor entry exists in this profile, including partial prefixes. */
+	return !l->last_call && !l->in_flight && p->b->granted &&
+	       p->journal.attempted == p->journal.verified &&
+	       s31_runtime_clock_check(&p->journal);
+}
+
+static void s31_runtime_latch(struct s31_prepared_bench *p)
+{
+	s31_cal_fault(&p->runtime->session.lease);
+	s31_icg_bench_fault = true;
+	dev_err(p->dev, "modem-runtime fault; owner pinned\n");
+}
+
+static void s31_runtime_expiry_work(struct work_struct *work)
+{
+	struct s31_prepared_bench *p = container_of(to_delayed_work(work),
+						   struct s31_prepared_bench, expiry);
+	struct s31_runtime *r = p->runtime;
+	u32 sample[S31_ANA_OBS_COUNT];
+	int ret;
+
+	mutex_lock(&s31_icg_bench_lock);
+	if (r->closed || s31_icg_bench_fault)
+		goto out;
+	if (s31_prepared_ana_sample(p, sample) ||
+	    memcmp(sample, p->held_ana, sizeof(sample))) {
+		s31_runtime_latch(p);
+		goto out;
+	}
+	ret = s31_runtime_expire(r, p->expiry_generation, s31_runtime_now_ms(p));
+	if (ret == -EAGAIN) {
+		u64 now = s31_runtime_now_ms(p);
+		unsigned long delay = msecs_to_jiffies(max_t(u64, 1, r->deadline_ms > now ?
+							      r->deadline_ms - now : 1));
+
+		if (!schedule_delayed_work(&p->expiry, delay))
+			s31_runtime_latch(p);
+	} else if (ret) {
+		s31_runtime_latch(p);
+	} else {
+		dev_info(p->dev, "modem-runtime restored generation=%llu elapsed_ms=%llu calls=0 sar-checks=%u\n",
+			 r->session.lease.live.generation, r->serviced_ms - r->started_ms,
+			 p->b->sar_checks);
+	}
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+}
+
+static int s31_runtime_clock_arm(void *ctx, __u64 generation, __u64 deadline_ms)
+{
+	struct s31_prepared_bench *p = ctx;
+	u64 now = s31_runtime_now_ms(p);
+
+	p->expiry_generation = generation;
+	return schedule_delayed_work(&p->expiry,
+		msecs_to_jiffies(max_t(u64, 1, deadline_ms > now ?
+				      deadline_ms - now : 1))) ? 0 : -EIO;
+}
+
+static int s31_runtime_clock_enable(struct s31_prepared_bench *p)
+{
+	struct s31_runtime *r = p->runtime;
+
+	if (!r || !s31_handoff_inhibited(p))
+		return -EAGAIN;
+	p->held_ana = devm_kcalloc(p->dev, S31_ANA_OBS_COUNT, sizeof(u32), GFP_KERNEL);
+	if (!p->held_ana)
+		return -ENOMEM;
+	INIT_DELAYED_WORK(&p->expiry, s31_runtime_expiry_work);
+	r->ops.resource.take = s31_prepared_take;
+	r->ops.resource.drop = s31_prepared_drop;
+	r->ops.resource.verify = s31_prepared_verify;
+	r->ops.resource.quiet = s31_runtime_clock_quiet;
+	r->ops.grant = s31_runtime_clock_grant;
+	r->ops.arm = s31_runtime_clock_arm;
+	p->journal.check = s31_runtime_clock_check;
+	p->journal.write = s31_prepared_write;
+	p->b->runtime_owner = p;
+	p->runtime_enabled = true;
+	return 0;
+}
+
 static int s31_prepared_run(struct device *dev, struct device *claims,
 			    struct s31_icg_bench *b,
 			    void __iomem *sys, void __iomem *lp)
@@ -1675,6 +1830,8 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		ret = s31_runtime_negative_init(p);
 		if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
 			ret = s31_handoff_inhibit(p);
+		if (!ret && of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT))
+			ret = s31_runtime_clock_enable(p);
 		return ret;
 	}
 
@@ -1993,6 +2150,11 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT) &&
+	    (!of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT) ||
+	     IS_ENABLED(CONFIG_OF_OVERLAY)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT) &&
 	    !of_property_present(dev->of_node, S31_HANDOFF_OBSERVE_DT))
 		return -EINVAL;
@@ -2420,12 +2582,16 @@ static void s31_owner_detach(struct platform_device *pdev)
 		s31_handoff_restore(p);
 	if (s31_icg_bench_fault) {
 		mutex_unlock(&s31_icg_bench_lock);
+		if (p && p->runtime_enabled)
+			cancel_delayed_work_sync(&p->expiry);
 		dev_err(claims, "prepared owner quarantined; resources pinned until reboot\n");
 		return;
 	}
 	/* Only the verified IDLE or pre-write refusal paths get here. */
 	dev_set_drvdata(claims, NULL);
 	mutex_unlock(&s31_icg_bench_lock);
+	if (p && p->runtime_enabled)
+		cancel_delayed_work_sync(&p->expiry);
 	devres_release_group(claims, claims);
 	root_device_unregister(claims);
 	s31_owner_dev = NULL;
@@ -2543,6 +2709,17 @@ static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr
 	p = dev_get_drvdata(dev);
 	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed) {
 		ret = s31_runtime_start(p->runtime);
+		if (!ret && p->runtime_enabled) {
+			if (s31_prepared_ana_sample(p, p->held_ana)) {
+				s31_runtime_latch(p);
+				ret = -EIO;
+			} else {
+				dev_info(p->dev, "modem-runtime held generation=%llu dwell=1000ms calls=0\n",
+					 p->runtime->session.lease.live.generation);
+			}
+		}
+		if (p->runtime_enabled && p->runtime->session.lease.phase == S31_CAL_QUARANTINED)
+			s31_runtime_latch(p);
 		p->last_start = ret;
 	}
 	mutex_unlock(&s31_icg_bench_lock);
