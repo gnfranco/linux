@@ -24,4 +24,6 @@
 #define S31_PHY_WORKER_READ_RF	_IOR(0xb7, 10, __u32)
 #define S31_PHY_WORKER_SET_RF	_IOW(0xb7, 11, __u32)
 
+#define S31_PHY_WORKER_CLOCK_PREFLIGHT	_IO(0xb7, 12)
+
 #endif
