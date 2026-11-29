@@ -41,6 +41,7 @@
 #define S31_RUNTIME_ANA_DT "esp,modem-runtime-bbpll-read"
 #define S31_RUNTIME_FE_DT "esp,modem-runtime-fe-observe"
 #define S31_RUNTIME_WORKER_DT "esp,modem-runtime-worker-read"
+#define S31_RUNTIME_WORKER_WRITE_DT "esp,modem-runtime-worker-bb-clear"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -109,7 +110,8 @@ struct s31_icg_bench {
 struct s31_phy_worker {
 	struct pid *tgid;
 	u64 generation;
-	bool started;
+	bool started, bb_read, bb_written, fe_read;
+	u32 bb_value;
 };
 
 /* Protected by s31_icg_bench_lock. No file contains a backend pointer. */
@@ -1022,6 +1024,7 @@ struct s31_prepared_bench {
 	__u64 expiry_generation;
 	u32 *held_ana;
 	u32 held_fe[3];
+	bool worker_write, worker_bb_checked;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1891,6 +1894,15 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 		}
 		s31_runtime_fe_log(p, "expiry", fe);
 	}
+	/* The only admitted store writes the already verified zero word.
+	 * Check it independently of the worker file, even after worker death.
+	 */
+	if (p->worker_bb_checked &&
+	    (s31_runtime_verify(r) || readl(p->sys + 0x18) ||
+	     readl(p->sys + 0x18) || s31_runtime_verify(r))) {
+		s31_runtime_latch(p);
+		goto out;
+	}
 	ret = s31_runtime_expire(r, p->expiry_generation, s31_runtime_now_ms(p));
 	if (ret == -EAGAIN) {
 		u64 now = s31_runtime_now_ms(p);
@@ -1902,6 +1914,7 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 	} else if (ret) {
 		s31_runtime_latch(p);
 	} else {
+		p->worker_bb_checked = false;
 		dev_info(p->dev, "modem-runtime restored generation=%llu elapsed_ms=%llu calls=0 sar-checks=%u\n",
 			 r->session.lease.live.generation, r->serviced_ms - r->started_ms,
 			 p->b->sar_checks);
@@ -2336,6 +2349,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_WORKER_WRITE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_FE_DT))
 		return -EINVAL;
@@ -2951,7 +2968,7 @@ static DEVICE_ATTR_WO(hold_once);
 
 /*
  * A single file owner, bound to its opening thread group and one
- * PREPARED generation. No mmap, write, arbitrary register offset,
+ * PREPARED generation. No mmap, arbitrary register offset,
  * vendor ticket or ability to extend the expiry. The kernel alone
  * performs the previously qualified clock/analog operations.
  */
@@ -2996,7 +3013,7 @@ static int s31_worker_release(struct inode *inode, struct file *file)
 	if (s31_worker_owner == w)
 		s31_worker_owner = NULL;
 	mutex_unlock(&s31_icg_bench_lock);
-	/* Read-only worker death cannot leave vendor work in flight.
+	/* The fixed zero store cannot leave vendor work in flight.
 	 * The independent owner services the original expiry as usual.
 	 */
 	put_pid(w->tgid);
@@ -3009,11 +3026,14 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 	struct s31_phy_worker *w = file->private_data;
 	struct s31_prepared_bench *p;
 	struct s31_runtime *r;
-	u32 value = 0;
+	u32 value = 0, requested = 0;
 	long ret = -ENODEV;
 
 	if (!capable(CAP_SYS_RAWIO) || task_tgid(current) != w->tgid)
 		return -EPERM;
+	if (cmd == S31_PHY_WORKER_CLEAR_BB &&
+	    copy_from_user(&requested, (void __user *)arg, sizeof(requested)))
+		return -EFAULT;
 	mutex_lock(&s31_icg_bench_lock);
 	p = s31_worker_backend;
 	if (!p || s31_worker_owner != w || system_state != SYSTEM_RUNNING)
@@ -3054,8 +3074,70 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			ret = -ESTALE;
 			break;
 		}
+		w->bb_read = true;
+		w->bb_value = value;
 		dev_info(p->dev, "modem-worker read generation=%llu bb_cfg=%08x writes=0\n",
 			 w->generation, value);
+		ret = 0;
+		break;
+	case S31_PHY_WORKER_CLEAR_BB:
+	case S31_PHY_WORKER_READ_FE:
+		ret = -ENOTTY;
+		if (!p->worker_write)
+			break;
+		ret = -ESTALE;
+		if (!w->started || r->session.lease.phase != S31_CAL_PREPARED ||
+		    r->session.lease.live.generation != w->generation ||
+		    s31_runtime_now_ms(p) >= r->deadline_ms)
+			break;
+		if (cmd == S31_PHY_WORKER_CLEAR_BB) {
+			ret = -EALREADY;
+			if (w->bb_written)
+				break;
+			/* Bit1 semantics are undocumented: qualify only an
+			 * idempotent write of the observed reset value.
+			 */
+			ret = -EINVAL;
+			if (!w->bb_read || w->bb_value || requested)
+				break;
+			ret = -EIO;
+			if (s31_runtime_verify(r) || readl(p->sys + 0x18) ||
+			    readl(p->sys + 0x18) || s31_runtime_verify(r))
+				goto fault;
+			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
+				ret = -ESTALE;
+				break;
+			}
+			p->worker_bb_checked = true;
+			writel(0, p->sys + 0x18);
+			if (readl(p->sys + 0x18) || readl(p->sys + 0x18) ||
+			    s31_runtime_verify(r))
+				goto fault;
+			w->bb_written = true;
+			dev_info(p->dev, "modem-worker write generation=%llu bb_cfg=00000000 readback=00000000 idempotent=1\n",
+				 w->generation);
+		} else {
+			ret = -EINVAL;
+			if (!w->bb_written)
+				break;
+			ret = -EALREADY;
+			if (w->fe_read)
+				break;
+			ret = -EIO;
+			if (s31_runtime_verify(r))
+				goto fault;
+			value = readl(p->b->fe + 0x890);
+			if (value != p->held_fe[2] ||
+			    value != readl(p->b->fe + 0x890) || s31_runtime_verify(r))
+				goto fault;
+			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
+				ret = -ESTALE;
+				break;
+			}
+			w->fe_read = true;
+			dev_info(p->dev, "modem-worker fe-read generation=%llu txrx_ctrl=%08x writes=0\n",
+				 w->generation, value);
+		}
 		ret = 0;
 		break;
 	default:
@@ -3066,7 +3148,7 @@ fault:
 	s31_runtime_latch(p);
 out:
 	mutex_unlock(&s31_icg_bench_lock);
-	if (!ret && cmd == S31_PHY_WORKER_READ_BB &&
+	if (!ret && (cmd == S31_PHY_WORKER_READ_BB || cmd == S31_PHY_WORKER_READ_FE) &&
 	    copy_to_user((void __user *)arg, &value, sizeof(value)))
 		ret = -EFAULT;
 	return ret;
@@ -3086,7 +3168,7 @@ static struct miscdevice s31_worker_misc = {
 	.mode = 0600,
 };
 
-static int s31_worker_register(struct device *claims)
+static int s31_worker_register(struct device *claims, bool write)
 {
 	struct s31_prepared_bench *p = dev_get_drvdata(claims);
 	int ret;
@@ -3098,6 +3180,7 @@ static int s31_worker_register(struct device *claims)
 	if (ret)
 		return ret;
 	mutex_lock(&s31_icg_bench_lock);
+	p->worker_write = write;
 	s31_worker_backend = p;
 	mutex_unlock(&s31_icg_bench_lock);
 	s31_worker_registered = true;
@@ -3243,7 +3326,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 	if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
 		ret = devm_device_add_group(claims, &s31_handoff_group);
 	if (!ret && of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT))
-		ret = s31_worker_register(claims);
+		ret = s31_worker_register(claims, of_property_present(dev->of_node,
+								      S31_RUNTIME_WORKER_WRITE_DT));
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);

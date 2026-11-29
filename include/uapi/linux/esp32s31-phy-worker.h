@@ -5,8 +5,11 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-/* Experimental, fixed read-only PREPARED worker; not an RF grant. */
+/* Experimental, fixed PREPARED worker; not an RF grant. */
 #define S31_PHY_WORKER_START	_IO(0xb7, 0)
 #define S31_PHY_WORKER_READ_BB	_IOR(0xb7, 1, __u32)
+
+#define S31_PHY_WORKER_CLEAR_BB	_IOW(0xb7, 2, __u32)
+#define S31_PHY_WORKER_READ_FE	_IOR(0xb7, 3, __u32)
 
 #endif
