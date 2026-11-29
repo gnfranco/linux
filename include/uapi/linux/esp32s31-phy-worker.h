@@ -36,4 +36,6 @@
 
 #define S31_PHY_WORKER_BIAS_BIT1	_IO(0xb7, 17)
 
+#define S31_PHY_WORKER_BIAS_CTRL	_IO(0xb7, 18)
+
 #endif
