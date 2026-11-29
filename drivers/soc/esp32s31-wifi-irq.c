@@ -1199,6 +1199,70 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 	return 0;
 }
 
+/*
+ * The control windows have already been qualified by the journal.
+ * Observe the analog clock prerequisites without touching the analog
+ * master in IDLE. Configuration bits are not measured clock activity.
+ */
+struct s31_ana_clock_sample {
+	u32 hp_ctrl, hp, sys, sys_map, lp, lp_force, lp_map, lp_reset;
+	u32 ana_power, state, pll_state;
+};
+
+static int s31_ana_clock_read(struct s31_prepared_bench *p,
+			      struct s31_ana_clock_sample *v)
+{
+	if (regmap_read(p->b->hp, S31_HP_MODEM_CTRL0, &v->hp_ctrl) ||
+	    regmap_read(p->b->hp, S31_HP_MODEM_CONF, &v->hp))
+		return -EAGAIN;
+	v->sys = readl(p->sys + 0x04);
+	v->sys_map = readl(p->sys + 0x0c);
+	v->lp = readl(p->lp + 0x18);
+	v->lp_force = readl(p->lp + 0x1c);
+	v->lp_map = readl(p->lp + 0x20);
+	v->lp_reset = readl(p->lp + 0x24);
+	v->ana_power = readl(p->b->pmu + 0x208);
+	v->state = readl(p->b->pmu + S31_PMU_CLK_STATE0);
+	v->pll_state = readl(p->b->pmu + S31_PMU_CLK_STATE3);
+	if (v->hp_ctrl == U32_MAX || v->hp == U32_MAX ||
+	    v->sys == U32_MAX || v->sys_map == U32_MAX ||
+	    v->lp == U32_MAX || v->lp_force == U32_MAX || v->lp_map == U32_MAX ||
+	    v->lp_reset == U32_MAX || v->ana_power == U32_MAX ||
+	    v->state == U32_MAX || v->pll_state == U32_MAX)
+		return -EAGAIN;
+	return 0;
+}
+
+static int s31_ana_clock_observe(struct s31_prepared_bench *p,
+				 struct s31_ana_clock_sample *v)
+{
+	struct s31_ana_clock_sample second;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!p->b->ana || !s31_prepared_check_hw(&p->journal) ||
+	    s31_ana_clock_read(p, v) || s31_ana_clock_read(p, &second) ||
+	    memcmp(v, &second, sizeof(*v)) ||
+	    !s31_prepared_check_hw(&p->journal))
+		return -EAGAIN;
+	return 0;
+}
+
+static void s31_ana_clock_log(struct device *dev, struct s31_prepared_bench *p,
+			      const char *phase)
+{
+	struct s31_ana_clock_sample v;
+
+	if (!p->b->ana)
+		return;
+	if (s31_ana_clock_observe(p, &v)) {
+		dev_info(dev, "modem-ana-clock %s unstable\n", phase);
+		return;
+	}
+	dev_info(dev, "modem-ana-clock %s hp_ctrl=%08x hp=%08x sys=%08x sys_map=%08x lp=%08x lp_force=%08x lp_map=%08x lp_reset=%08x ana_power=%08x state=%08x pll_state=%08x\n",
+		 phase, v.hp_ctrl, v.hp, v.sys, v.sys_map, v.lp, v.lp_force,
+		 v.lp_map, v.lp_reset, v.ana_power, v.state, v.pll_state);
+}
+
 static int s31_prepared_run(struct device *dev, struct device *claims,
 			    struct s31_icg_bench *b,
 			    void __iomem *sys, void __iomem *lp)
@@ -1249,6 +1313,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 	if (claims != dev)
 		s31_prepared_lp_log(dev, b, "baseline");
 
+	s31_ana_clock_log(dev, p, "baseline");
 	ret = s31_prepared_session_start(&p->session, &ops);
 	if (ret == -EAGAIN)
 		return ret;
@@ -1256,6 +1321,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		goto fault;
 	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
 		 p->journal.expected[S31_PREP_CLK0], p->journal.expected[S31_PREP_CLK1]);
+	s31_ana_clock_log(dev, p, "held");
 	if (b->ana && s31_prepared_ana_sample(p, ana_start))
 		goto fault;
 	msleep(50);
@@ -1280,6 +1346,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		goto fault;
 	if (claims != dev)
 		s31_prepared_lp_log(dev, b, "restored");
+	s31_ana_clock_log(dev, p, "restored");
 	dev_info(dev, "modem-prepared restored calls=0 sar-checks=%u\n", b->sar_checks);
 	return 0;
 
@@ -1971,6 +2038,43 @@ out:
 }
 static DEVICE_ATTR_ADMIN_RO(runtime_audit);
 
+/*
+ * IDLE telemetry only. Never dereference b->ana here. In particular,
+ * root enable alone does not establish a safe analog MMIO aperture.
+ */
+static ssize_t analog_clock_audit_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct s31_prepared_bench *p;
+	struct s31_ana_clock_sample v;
+	ssize_t ret = -EAGAIN;
+
+	mutex_lock(&s31_icg_bench_lock);
+	p = dev_get_drvdata(dev);
+	if (system_state != SYSTEM_RUNNING || !p ||
+	    !s31_prepared_session_disposable(&p->session, &p->journal,
+					      p->backend.granted) ||
+	    s31_ana_clock_observe(p, &v))
+		goto out;
+	ret = sysfs_emit(buf,
+			 "idle_baseline=1 hp_ctrl=%08x hp=%08x sys=%08x sys_map=%08x lp=%08x lp_force=%08x lp_map=%08x lp_reset=%08x ana_power=%08x state=%08x pll_state=%08x analog_mmio=not_qualified\n",
+			 v.hp_ctrl, v.hp, v.sys, v.sys_map, v.lp, v.lp_force,
+			 v.lp_map, v.lp_reset, v.ana_power, v.state, v.pll_state);
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+static DEVICE_ATTR_ADMIN_RO(analog_clock_audit);
+
+static struct attribute *s31_owner_analog_clock_attrs[] = {
+	&dev_attr_analog_clock_audit.attr,
+	NULL,
+};
+
+static const struct attribute_group s31_owner_analog_clock_group = {
+	.attrs = s31_owner_analog_clock_attrs,
+};
+
 static struct attribute *s31_owner_audit_attrs[] = {
 	&dev_attr_runtime_audit.attr,
 	NULL,
@@ -2025,6 +2129,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		ret = -EINVAL;
 	if (!ret)
 		ret = devm_device_add_group(claims, &s31_owner_audit_group);
+	if (!ret && ((struct s31_prepared_bench *)dev_get_drvdata(claims))->b->ana)
+		ret = devm_device_add_group(claims, &s31_owner_analog_clock_group);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);
