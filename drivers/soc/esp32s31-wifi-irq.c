@@ -2122,8 +2122,15 @@ static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb,
 		expected[1] |= BIT(1);
 	if (p->worker_data_attempted)
 		expected[0] = 0x1e7;
-	if (memcmp(clock, expected, sizeof(clock)) ||
-	    !(readl(p->sys + 0x14) & BIT(10)))
+	if (memcmp(clock, expected, sizeof(clock))) {
+		if (ana_expected)
+			dev_err(p->dev, "modem-worker bias clock drift fe400=%08x/%08x fe800=%08x/%08x pmu1c=%08x/%08x ana18=%08x/%08x pmu208=%08x/%08x\n",
+				clock[0], expected[0], clock[1], expected[1],
+				clock[2], expected[2], clock[3], expected[3],
+				clock[4], expected[4]);
+		return -EIO;
+	}
+	if (!(readl(p->sys + 0x14) & BIT(10)))
 		return -EIO;
 	*bb = readl(p->b->bb80);
 	if (*bb != readl(p->b->bb80) ||
@@ -2258,23 +2265,38 @@ static bool s31_worker_bias_time(struct s31_prepared_bench *p, u64 margin)
 {
 	u64 now = s31_runtime_now_ms(p);
 
-	return now < p->runtime->deadline_ms &&
-	       p->runtime->deadline_ms - now > margin;
+	if (now >= p->runtime->deadline_ms ||
+	    p->runtime->deadline_ms - now <= margin) {
+		dev_err(p->dev, "modem-worker bias deadline now=%llu deadline=%llu margin=%llu\n",
+			now, p->runtime->deadline_ms, margin);
+		return false;
+	}
+	return true;
 }
 
 static int s31_worker_bias_sample(struct s31_prepared_bench *p, const u32 *expected)
 {
 	u32 sample[S31_ANA_OBS_COUNT];
+	unsigned int i;
 
 	if (!(readl(p->sys + 0x14) & BIT(10)) ||
 	    s31_prepared_ana_sample(p, sample) ||
-	    !(readl(p->sys + 0x14) & BIT(10)))
+	    !(readl(p->sys + 0x14) & BIT(10))) {
+		dev_err(p->dev, "modem-worker bias analog sample refused\n");
 		return -EIO;
+	}
 
 	/* The qualified BBPLL path permits this RO selector status bit. */
 	if (expected[S31_ANA_OBS_CFG] != 0x2d)
 		sample[S31_ANA_OBS_TIMING1] &= ~BIT(24);
-	return memcmp(sample, expected, sizeof(sample)) ? -EIO : 0;
+	for (i = 0; i < ARRAY_SIZE(sample); i++) {
+		if (sample[i] != expected[i]) {
+			dev_err(p->dev, "modem-worker bias analog index=%u got=%08x expected=%08x\n",
+				i, sample[i], expected[i]);
+			return -EIO;
+		}
+	}
+	return 0;
 }
 
 static int s31_worker_bias_check(struct s31_prepared_bench *p,
@@ -2286,8 +2308,15 @@ static int s31_worker_bias_check(struct s31_prepared_bench *p,
 		return s31_worker_bias_sample(p, expected);
 
 	/* The full path checks the live selector and latch against this step. */
-	return s31_worker_fe_clock_check(p, &bb, expected) || bb != 0x3fffffff ?
-		-EIO : 0;
+	if (s31_worker_fe_clock_check(p, &bb, expected)) {
+		dev_err(p->dev, "modem-worker bias full resource check refused\n");
+		return -EIO;
+	}
+	if (bb != 0x3fffffff) {
+		dev_err(p->dev, "modem-worker bias BB80 drift=%08x\n", bb);
+		return -EIO;
+	}
+	return 0;
 }
 
 static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
@@ -2363,8 +2392,11 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 		}
 
 		if (s31_worker_bias_check(p, expected, bit1) ||
-		    !s31_worker_bias_time(p, poll_ms))
+		    !s31_worker_bias_time(p, poll_ms)) {
+			dev_err(p->dev, "modem-worker bias step=%u pre cmd=%08x latch=%08x refused\n",
+				i, command, expected[S31_ANA_OBS_CTRL1]);
 			return -EIO;
+		}
 		if (bit1 && write) {
 			/* Keep this set through any unknown completion or failed inverse. */
 			p->worker_bias_bit1_attempted = true;
@@ -2387,8 +2419,11 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 
 		expected[S31_ANA_OBS_CTRL1] = status;
 		if (s31_worker_bias_check(p, expected, bit1) ||
-		    !s31_worker_bias_time(p, 0))
+		    !s31_worker_bias_time(p, 0)) {
+			dev_err(p->dev, "modem-worker bias step=%u post cmd=%08x status=%08x refused\n",
+				i, command, status);
 			return -EIO;
+		}
 		if (trial) {
 			if (command != S31_ANA_BBPLL_STATUS &&
 			    !write && status != (command | read_data)) {
@@ -2404,12 +2439,17 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 	}
 
 	if (!s31_runtime_bbpll_result(status) ||
-	    (trial && status != p->held_ana[S31_ANA_OBS_CTRL1]))
+	    (trial && status != p->held_ana[S31_ANA_OBS_CTRL1])) {
+		dev_err(p->dev, "modem-worker bias final BBPLL status=%08x expected=%08x\n",
+			status, p->held_ana[S31_ANA_OBS_CTRL1]);
 		return -EIO;
+	}
 	expected[S31_ANA_OBS_CFG] = 0x2d;
 	writel(0x2d, ana + S31_ANA_CONF1);
-	if (s31_worker_bias_check(p, expected, bit1) || !s31_worker_bias_time(p, 0))
+	if (s31_worker_bias_check(p, expected, bit1) || !s31_worker_bias_time(p, 0)) {
+		dev_err(p->dev, "modem-worker bias final selector/latch check refused\n");
 		return -EIO;
+	}
 
 	/* CTRL1 is a command latch. Keep the qualified observation only. */
 	p->held_ana[S31_ANA_OBS_CTRL1] = status;
