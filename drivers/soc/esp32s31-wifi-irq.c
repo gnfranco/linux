@@ -33,6 +33,7 @@
 #define S31_HANDOFF_OBSERVE_DT "esp,modem-handoff-observe"
 #define S31_HANDOFF_INHIBIT_DT "esp,modem-handoff-inhibit"
 #define S31_RUNTIME_HOLD_DT "esp,modem-runtime-prepared-control"
+#define S31_RUNTIME_ANA_DT "esp,modem-runtime-bbpll-read"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -997,7 +998,7 @@ struct s31_prepared_bench {
 	struct s31_runtime *runtime;
 	int last_start;
 	unsigned int handoff_stage;
-	bool runtime_enabled;
+	bool runtime_enabled, runtime_ana;
 	struct delayed_work expiry;
 	__u64 expiry_generation;
 	u32 *held_ana;
@@ -1701,6 +1702,116 @@ static void s31_runtime_latch(struct s31_prepared_bench *p)
 	dev_err(p->dev, "modem-runtime fault; owner pinned\n");
 }
 
+/*
+ * Only the fixed, previously qualified BBPLL status read. The trusted
+ * clock-only profile excludes the LP/PAU and Linux software competitors.
+ * Keep hardware arbitration enabled; do not claim a general RF grant.
+ * CTRL1 is a command latch, not a restorable configuration word.
+ */
+/* SDK BBPLL register 8: LOCK/END set, OVF/UDF clear. */
+static bool s31_runtime_bbpll_result(u32 status)
+{
+	return (status & ~GENMASK(19, 16)) == 0x00c00866;
+}
+
+static bool s31_runtime_ana_reference(const u32 *v)
+{
+	return v[S31_ANA_OBS_DATE] == S31_ANA_DATE_ID &&
+	       v[S31_ANA_OBS_CTRL0] == 0 &&
+	       (v[S31_ANA_OBS_CTRL1] == 0 ||
+		s31_runtime_bbpll_result(v[S31_ANA_OBS_CTRL1])) &&
+	       v[S31_ANA_OBS_TIMING0] == 0x07000000 &&
+	       v[S31_ANA_OBS_TIMING1] == 0x06000000 &&
+	       v[S31_ANA_OBS_BURST] == 0x40000001 &&
+	       v[S31_ANA_OBS_CFG] == 0x2d &&
+	       v[S31_ANA_OBS_ROUTE] == 4 &&
+	       v[S31_ANA_OBS_ARB] == 0x42;
+}
+
+static bool s31_runtime_ana_step(struct s31_prepared_bench *p, u32 cfg, u32 ctrl1)
+{
+	void __iomem *ana = p->b->ana;
+	u32 date, first, second, conf, route, timing0, timing1, burst, arb;
+
+	if (s31_runtime_verify(p->runtime) ||
+	    readl(p->b->pmu + 0x208) != 0x40000000) {
+		dev_err(p->dev, "modem-runtime-bbpll grant/power check failed\n");
+		return false;
+	}
+	date = readl(ana + S31_ANA_DATE);
+	first = readl(ana);
+	second = readl(ana + 4);
+	conf = readl(ana + S31_ANA_CONF1);
+	route = readl(ana + S31_ANA_CONF2);
+	timing0 = readl(ana + 0x08);
+	timing1 = readl(ana + 0x0c);
+	burst = readl(ana + 0x14);
+	arb = readl(ana + 0x2c);
+	/* Upper byte is RO status; bit24 can change with slave selection. */
+	if (date == S31_ANA_DATE_ID && !first && second == ctrl1 &&
+	    conf == cfg && route == 4 && timing0 == 0x07000000 &&
+	    (timing1 == 0x06000000 || (cfg != 0x2d && timing1 == 0x07000000)) &&
+	    burst == 0x40000001 && arb == 0x42 &&
+	    s31_ana_idle(ana))
+		return true;
+	dev_err(p->dev, "modem-runtime-bbpll step cfg=%08x/%08x ctrl=%08x/%08x expected=%08x date=%08x route=%08x timing=%08x/%08x burst=%08x arb=%08x\n",
+		conf, cfg, first, second, ctrl1, date, route, timing0, timing1, burst, arb);
+	return false;
+}
+
+static int s31_runtime_bbpll(struct s31_prepared_bench *p)
+{
+	void __iomem *ana = p->b->ana;
+	u32 selected = (0x2d & ~S31_ANA_SLAVES) |
+		       (S31_ANA_SLAVES & ~S31_ANA_BBPLL_SELECT);
+	u32 final[S31_ANA_OBS_COUNT], status, expected;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	dev_info(p->dev, "modem-runtime-bbpll initial date=%08x ctrl=%08x/%08x timing=%08x/%08x burst=%08x cfg=%08x route=%08x arb=%08x\n",
+		 p->held_ana[0], p->held_ana[1], p->held_ana[2], p->held_ana[3],
+		 p->held_ana[4], p->held_ana[5], p->held_ana[6], p->held_ana[7], p->held_ana[8]);
+	if (!s31_runtime_ana_reference(p->held_ana) ||
+	    !s31_runtime_ana_step(p, 0x2d, p->held_ana[S31_ANA_OBS_CTRL1]))
+		return -EIO;
+	writel(selected, ana + S31_ANA_CONF1);
+	expected = p->held_ana[S31_ANA_OBS_CTRL1];
+	for (i = 0; i < 2; i++) {
+		if (!s31_runtime_ana_step(p, selected, expected))
+			return -EIO;
+		/* WR=0, slave 0x66, register 8; route chooses master 1. */
+		writel(S31_ANA_BBPLL_STATUS, ana + 4);
+		ret = readl_poll_timeout(ana + 4, status,
+					 !(status & S31_ANA_BUSY), 1, 10000);
+		if (ret || !s31_runtime_bbpll_result(status)) {
+			dev_err(p->dev, "modem-runtime-bbpll completion ret=%d status=%08x\n",
+				ret, status);
+			return -EIO;
+		}
+		expected = status;
+		if (!s31_runtime_ana_step(p, selected, expected))
+			return -EIO;
+		dev_info(p->dev, "modem-runtime-bbpll generation=%llu read=%u status=%08x data=%02x\n",
+			 p->runtime->session.lease.live.generation, i, status,
+			 (status >> 16) & 0xff);
+	}
+	if (!s31_runtime_ana_step(p, selected, expected))
+		return -EIO;
+	writel(0x2d, ana + S31_ANA_CONF1);
+	if (s31_prepared_ana_sample(p, final) ||
+	    !s31_runtime_ana_reference(final) ||
+	    final[S31_ANA_OBS_CTRL1] != expected)
+		return -EIO;
+	/* Update only the observed read-result latch; all config is exact. */
+	p->held_ana[S31_ANA_OBS_CTRL1] = final[S31_ANA_OBS_CTRL1];
+	if (memcmp(p->held_ana, final, sizeof(final)))
+		return -EIO;
+	dev_info(p->dev, "modem-runtime-bbpll restored cfg=0000002d ctrl1=%08x\n",
+		 final[S31_ANA_OBS_CTRL1]);
+	return 0;
+}
+
 static void s31_runtime_expiry_work(struct work_struct *work)
 {
 	struct s31_prepared_bench *p = container_of(to_delayed_work(work),
@@ -1830,8 +1941,11 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		ret = s31_runtime_negative_init(p);
 		if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
 			ret = s31_handoff_inhibit(p);
-		if (!ret && of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT))
+		if (!ret && of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT)) {
 			ret = s31_runtime_clock_enable(p);
+			p->runtime_ana = !ret &&
+				of_property_present(dev->of_node, S31_RUNTIME_ANA_DT);
+		}
 		return ret;
 	}
 
@@ -2150,6 +2264,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_ANA_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT) &&
 	    (!of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT) ||
 	     IS_ENABLED(CONFIG_OF_OVERLAY)))
@@ -2710,7 +2828,8 @@ static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr
 	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed) {
 		ret = s31_runtime_start(p->runtime);
 		if (!ret && p->runtime_enabled) {
-			if (s31_prepared_ana_sample(p, p->held_ana)) {
+			if (s31_prepared_ana_sample(p, p->held_ana) ||
+			    (p->runtime_ana && s31_runtime_bbpll(p))) {
 				s31_runtime_latch(p);
 				ret = -EIO;
 			} else {
