@@ -18,4 +18,7 @@
 #define S31_PHY_WORKER_FREQ_DISABLE	_IO(0xb7, 6)
 #define S31_PHY_WORKER_ANA_IDLE	_IO(0xb7, 7)
 
+#define S31_PHY_WORKER_READ_XTAL	_IOR(0xb7, 8, __u32)
+#define S31_PHY_WORKER_SET_XTAL	_IOW(0xb7, 9, __u32)
+
 #endif
