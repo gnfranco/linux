@@ -34,6 +34,7 @@
 #define S31_HANDOFF_INHIBIT_DT "esp,modem-handoff-inhibit"
 #define S31_RUNTIME_HOLD_DT "esp,modem-runtime-prepared-control"
 #define S31_RUNTIME_ANA_DT "esp,modem-runtime-bbpll-read"
+#define S31_RUNTIME_FE_DT "esp,modem-runtime-fe-observe"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -95,7 +96,7 @@ struct s31_icg_bench {
 	bool xtal_snapshot, pau_snapshot;
 	struct regmap *lp_aon;
 	void __iomem *lp_peri, *adc, *ana;
-	void __iomem *lp_sys, *pau, *lp_pwr;
+	void __iomem *lp_sys, *pau, *lp_pwr, *fe;
 	u32 sar_clk, sar_date, sar_words[10];
 };
 
@@ -1002,6 +1003,7 @@ struct s31_prepared_bench {
 	struct delayed_work expiry;
 	__u64 expiry_generation;
 	u32 *held_ana;
+	u32 held_fe[3];
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1812,12 +1814,47 @@ static int s31_runtime_bbpll(struct s31_prepared_bench *p)
 	return 0;
 }
 
+/*
+ * ECO0 ROM reads 0x20100028 bit 8 in its frequency wait loop.
+ * 0x2010001c and 0x20100890 are read-modify-write control words.
+ * Observe only during the restricted no-vendor hold. Neither bit
+ * 8 nor a stable control snapshot establishes general RF quiet.
+ */
+static int s31_runtime_fe_sample(struct s31_prepared_bench *p, u32 *sample)
+{
+	static const u32 offsets[] = { 0x1c, 0x28, 0x890 };
+	unsigned int i;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!p->b->fe || s31_runtime_verify(p->runtime))
+		return -EAGAIN;
+
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		sample[i] = readl(p->b->fe + offsets[i]);
+		if (sample[i] == U32_MAX)
+			return -EIO;
+	}
+	for (i = 0; i < ARRAY_SIZE(offsets); i++)
+		if (sample[i] != readl(p->b->fe + offsets[i]))
+			return -EAGAIN;
+
+	return s31_runtime_verify(p->runtime);
+}
+
+static void s31_runtime_fe_log(struct s31_prepared_bench *p, const char *phase,
+			       const u32 *sample)
+{
+	dev_info(p->dev, "modem-runtime-fe %s generation=%llu freq_ctrl=%08x freq_state=%08x txrx_ctrl=%08x rom_wait_bit=%u rf_quiet=not_established\n",
+		 phase, p->runtime->session.lease.live.generation,
+		 sample[0], sample[1], sample[2], !!(sample[1] & BIT(8)));
+}
+
 static void s31_runtime_expiry_work(struct work_struct *work)
 {
 	struct s31_prepared_bench *p = container_of(to_delayed_work(work),
 						   struct s31_prepared_bench, expiry);
 	struct s31_runtime *r = p->runtime;
-	u32 sample[S31_ANA_OBS_COUNT];
+	u32 sample[S31_ANA_OBS_COUNT], fe[3];
 	int ret;
 
 	mutex_lock(&s31_icg_bench_lock);
@@ -1827,6 +1864,14 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 	    memcmp(sample, p->held_ana, sizeof(sample))) {
 		s31_runtime_latch(p);
 		goto out;
+	}
+	if (p->b->fe) {
+		if (s31_runtime_fe_sample(p, fe) ||
+		    memcmp(fe, p->held_fe, sizeof(fe))) {
+			s31_runtime_latch(p);
+			goto out;
+		}
+		s31_runtime_fe_log(p, "expiry", fe);
 	}
 	ret = s31_runtime_expire(r, p->expiry_generation, s31_runtime_now_ms(p));
 	if (ret == -EAGAIN) {
@@ -2124,6 +2169,15 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 		}
 	}
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_FE_DT)) {
+		b.fe = esp32s31_wifi_map_snapshot(pdev, claims, "modem-fe-observe",
+						  0x20100000, 0x894);
+		if (IS_ERR(b.fe)) {
+			ret = PTR_ERR(b.fe);
+			goto out;
+		}
+	}
+
 	/* The prepared dwell needs no transaction on the shared analog master. */
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
 		ret = s31_prepared_run(dev, claims, &b, syscon, lpcon);
@@ -2264,6 +2318,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_FE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_ANA_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_ANA_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_HOLD_DT))
 		return -EINVAL;
@@ -2829,10 +2887,13 @@ static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr
 		ret = s31_runtime_start(p->runtime);
 		if (!ret && p->runtime_enabled) {
 			if (s31_prepared_ana_sample(p, p->held_ana) ||
-			    (p->runtime_ana && s31_runtime_bbpll(p))) {
+			    (p->runtime_ana && s31_runtime_bbpll(p)) ||
+			    (p->b->fe && s31_runtime_fe_sample(p, p->held_fe))) {
 				s31_runtime_latch(p);
 				ret = -EIO;
 			} else {
+				if (p->b->fe)
+					s31_runtime_fe_log(p, "held", p->held_fe);
 				dev_info(p->dev, "modem-runtime held generation=%llu dwell=1000ms calls=0\n",
 					 p->runtime->session.lease.live.generation);
 			}
