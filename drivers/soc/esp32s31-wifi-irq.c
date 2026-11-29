@@ -42,6 +42,7 @@
 #define S31_RUNTIME_FE_DT "esp,modem-runtime-fe-observe"
 #define S31_RUNTIME_WORKER_DT "esp,modem-runtime-worker-read"
 #define S31_RUNTIME_WORKER_WRITE_DT "esp,modem-runtime-worker-bb-clear"
+#define S31_RUNTIME_WORKER_FE_DT "esp,modem-runtime-worker-fe-off"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -1024,7 +1025,8 @@ struct s31_prepared_bench {
 	__u64 expiry_generation;
 	u32 *held_ana;
 	u32 held_fe[3];
-	bool worker_write, worker_bb_checked;
+	bool worker_write, worker_bb_checked, worker_fe_off;
+	unsigned int worker_fe_stage;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1713,7 +1715,7 @@ static int s31_runtime_clock_quiet(void *ctx)
 	struct s31_cal_lease *l = &p->runtime->session.lease;
 
 	/* No vendor entry exists in this profile, including partial prefixes. */
-	return !l->last_call && !l->in_flight && p->b->granted &&
+	return !l->last_call && !l->in_flight && !p->worker_fe_stage && p->b->granted &&
 	       p->journal.attempted == p->journal.verified &&
 	       s31_runtime_clock_check(&p->journal);
 }
@@ -1870,6 +1872,61 @@ static void s31_runtime_fe_log(struct s31_prepared_bench *p, const char *phase,
 		 sample[0], sample[1], sample[2], !!(sample[1] & BIT(8)));
 }
 
+/* Pinned ECO0 vendor force-off sequence and its matching release.
+ * This only qualifies the control word, not analog or RF quiescence.
+ * Never set arbitrary fields or restore through an uncertain grant.
+ */
+static const u32 s31_fe_states[] = {
+	0x00800050, 0x00800850, 0x00800a50, 0x00800250,
+};
+
+static int s31_worker_fe_step(struct s31_prepared_bench *p, unsigned int next,
+			      bool restoring)
+{
+	u32 sample[3];
+	unsigned int old = p->worker_fe_stage;
+	int ret;
+
+	if (old >= ARRAY_SIZE(s31_fe_states) || next >= ARRAY_SIZE(s31_fe_states))
+		return -EIO;
+	if ((!restoring && !((old == 0 && next == 1) || (old == 1 && next == 2))) ||
+	    (restoring && !(((old == 1 || old == 2) && next == 3) ||
+			    (old == 3 && next == 0))))
+		return -EINVAL;
+	if (p->held_fe[0] || p->held_fe[1] || p->held_fe[2] != s31_fe_states[0] ||
+	    !p->worker_bb_checked || s31_runtime_fe_sample(p, sample) ||
+	    readl(p->sys + 0x18) || readl(p->sys + 0x18) ||
+	    sample[0] || sample[1] || sample[2] != s31_fe_states[old])
+		return -EIO;
+	if (!restoring && s31_runtime_now_ms(p) >= p->runtime->deadline_ms)
+		return -ESTALE;
+
+	/* Record the attempted stage before the store; retain it on fault. */
+	p->worker_fe_stage = next ?: 3;
+	writel(s31_fe_states[next], p->b->fe + 0x890);
+	udelay(1);
+	ret = s31_runtime_fe_sample(p, sample);
+	if (ret || readl(p->sys + 0x18) || readl(p->sys + 0x18) ||
+	    sample[0] || sample[1] || sample[2] != s31_fe_states[next] ||
+	    s31_runtime_verify(p->runtime))
+		return -EIO;
+	p->worker_fe_stage = next;
+	dev_info(p->dev, "modem-worker fe-step generation=%llu old=%u next=%u word=%08x restore=%u\n",
+		 p->runtime->session.lease.live.generation, old, next,
+		 s31_fe_states[next], restoring);
+	return 0;
+}
+
+static int s31_worker_fe_restore(struct s31_prepared_bench *p)
+{
+	if (!p->worker_fe_stage)
+		return 0;
+	if (s31_worker_fe_step(p, 3, true) ||
+	    s31_worker_fe_step(p, 0, true))
+		return -EIO;
+	return 0;
+}
+
 static void s31_runtime_expiry_work(struct work_struct *work)
 {
 	struct s31_prepared_bench *p = container_of(to_delayed_work(work),
@@ -1881,6 +1938,22 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 	mutex_lock(&s31_icg_bench_lock);
 	if (r->closed || s31_icg_bench_fault)
 		goto out;
+	if (p->worker_fe_stage) {
+		/* Do not reverse early, while the authorized worker can continue. */
+		u64 now = s31_runtime_now_ms(p);
+
+		if (now < r->deadline_ms) {
+			if (s31_runtime_verify(r) ||
+			    !schedule_delayed_work(&p->expiry,
+					msecs_to_jiffies(max_t(u64, 1, r->deadline_ms - now))))
+				s31_runtime_latch(p);
+			goto out;
+		}
+		if (s31_worker_fe_restore(p)) {
+			s31_runtime_latch(p);
+			goto out;
+		}
+	}
 	if (s31_prepared_ana_sample(p, sample) ||
 	    memcmp(sample, p->held_ana, sizeof(sample))) {
 		s31_runtime_latch(p);
@@ -2349,6 +2422,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_WORKER_FE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_WORKER_WRITE_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_WORKER_WRITE_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT))
 		return -EINVAL;
@@ -3031,7 +3108,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 
 	if (!capable(CAP_SYS_RAWIO) || task_tgid(current) != w->tgid)
 		return -EPERM;
-	if (cmd == S31_PHY_WORKER_CLEAR_BB &&
+	if ((cmd == S31_PHY_WORKER_CLEAR_BB || cmd == S31_PHY_WORKER_FORCE_FE) &&
 	    copy_from_user(&requested, (void __user *)arg, sizeof(requested)))
 		return -EFAULT;
 	mutex_lock(&s31_icg_bench_lock);
@@ -3082,6 +3159,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		break;
 	case S31_PHY_WORKER_CLEAR_BB:
 	case S31_PHY_WORKER_READ_FE:
+	case S31_PHY_WORKER_FORCE_FE:
 		ret = -ENOTTY;
 		if (!p->worker_write)
 			break;
@@ -3116,6 +3194,23 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			w->bb_written = true;
 			dev_info(p->dev, "modem-worker write generation=%llu bb_cfg=00000000 readback=00000000 idempotent=1\n",
 				 w->generation);
+		} else if (cmd == S31_PHY_WORKER_FORCE_FE) {
+			unsigned int next = p->worker_fe_stage + 1;
+
+			ret = -ENOTTY;
+			if (!p->worker_fe_off)
+				break;
+			ret = -EINVAL;
+			if (!w->bb_written || !w->fe_read || next > 2 ||
+			    requested != s31_fe_states[next])
+				break;
+			ret = s31_worker_fe_step(p, next, false);
+			if (ret == -EIO)
+				goto fault;
+			if (ret)
+				break;
+			/* The next stage requires a fresh mediated read. */
+			w->fe_read = false;
 		} else {
 			ret = -EINVAL;
 			if (!w->bb_written)
@@ -3127,7 +3222,8 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			if (s31_runtime_verify(r))
 				goto fault;
 			value = readl(p->b->fe + 0x890);
-			if (value != p->held_fe[2] ||
+			if (value != (p->worker_fe_stage ?
+				      s31_fe_states[p->worker_fe_stage] : p->held_fe[2]) ||
 			    value != readl(p->b->fe + 0x890) || s31_runtime_verify(r))
 				goto fault;
 			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
@@ -3168,7 +3264,7 @@ static struct miscdevice s31_worker_misc = {
 	.mode = 0600,
 };
 
-static int s31_worker_register(struct device *claims, bool write)
+static int s31_worker_register(struct device *claims, struct device_node *np)
 {
 	struct s31_prepared_bench *p = dev_get_drvdata(claims);
 	int ret;
@@ -3180,7 +3276,8 @@ static int s31_worker_register(struct device *claims, bool write)
 	if (ret)
 		return ret;
 	mutex_lock(&s31_icg_bench_lock);
-	p->worker_write = write;
+	p->worker_write = of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
+	p->worker_fe_off = of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	s31_worker_backend = p;
 	mutex_unlock(&s31_icg_bench_lock);
 	s31_worker_registered = true;
@@ -3326,8 +3423,7 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 	if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
 		ret = devm_device_add_group(claims, &s31_handoff_group);
 	if (!ret && of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT))
-		ret = s31_worker_register(claims, of_property_present(dev->of_node,
-								      S31_RUNTIME_WORKER_WRITE_DT));
+		ret = s31_worker_register(claims, dev->of_node);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);

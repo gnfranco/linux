@@ -12,4 +12,6 @@
 #define S31_PHY_WORKER_CLEAR_BB	_IOW(0xb7, 2, __u32)
 #define S31_PHY_WORKER_READ_FE	_IOR(0xb7, 3, __u32)
 
+#define S31_PHY_WORKER_FORCE_FE	_IOW(0xb7, 4, __u32)
+
 #endif
