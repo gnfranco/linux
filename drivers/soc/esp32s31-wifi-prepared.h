@@ -92,4 +92,64 @@ static inline int s31_prepared_move(struct s31_prepared_journal *j,
 	return 0;
 }
 
+/*
+ * PREPARED-only session. The caller serializes access and must keep this
+ * object, the ops context and all hardware claims alive through quarantine.
+ * No userspace owner token, vendor activation or call ticket is exposed.
+ * In particular, this wrapper is not itself a hardware ownership grant.
+ */
+struct s31_prepared_session {
+	struct s31_cal_lease lease;
+	struct s31_cal_handle handle;
+};
+
+static inline bool s31_prepared_session_busy(const struct s31_prepared_session *s)
+{
+	return s->lease.phase != S31_CAL_IDLE || s->lease.prefix;
+}
+
+static inline int s31_prepared_session_verify(struct s31_prepared_session *s)
+{
+	struct s31_cal_lease *l = &s->lease;
+	int ret = s31_cal_check(l, s->handle);
+
+	if (ret)
+		return ret;
+	if (l->phase != S31_CAL_PREPARED ||
+	    l->prefix != S31_CAL_RESOURCE_COUNT ||
+	    l->last_call || l->in_flight || l->ops.verify(l->ops.ctx) != 1)
+		return s31_cal_fault(l);
+	return 0;
+}
+
+static inline int s31_prepared_session_start(struct s31_prepared_session *s,
+					     const struct s31_cal_ops *ops)
+{
+	int ret;
+
+	ret = s31_cal_acquire(&s->lease, ops, s, &s->handle);
+	if (ret)
+		return ret;
+	return s31_prepared_session_verify(s);
+}
+
+static inline int s31_prepared_session_stop(struct s31_prepared_session *s)
+{
+	int ret = s31_prepared_session_verify(s);
+
+	if (ret)
+		return ret;
+	ret = s31_cal_release(&s->lease, s->handle);
+	if (!ret)
+		s->handle = (struct s31_cal_handle){ 0 };
+	return ret;
+}
+
+static inline int s31_prepared_session_owner_lost(struct s31_prepared_session *s)
+{
+	if (!s31_prepared_session_busy(s))
+		return 0;
+	return s31_cal_fault(&s->lease);
+}
+
 #endif

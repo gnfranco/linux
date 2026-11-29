@@ -18,6 +18,7 @@
 
 struct fixture {
 	struct s31_prepared_journal j;
+	struct s31_prepared_session session;
 	__u32 actual[S31_PREP_WORDS];
 	unsigned int writes, resets, fail_write, drift_write;
 };
@@ -88,6 +89,105 @@ static int drop_all(struct fixture *f)
 	return 0;
 }
 
+static int take(void *ctx, enum s31_cal_resource resource)
+{
+	struct fixture *f = ctx;
+
+	return s31_prepared_move(&f->j, resource, true);
+}
+
+static int drop(void *ctx, enum s31_cal_resource resource)
+{
+	struct fixture *f = ctx;
+
+	return s31_prepared_move(&f->j, resource, false);
+}
+
+static int verify(void *ctx)
+{
+	struct fixture *f = ctx;
+
+	return f->j.verified == ARRAY_SIZE(s31_prepared_steps) &&
+	       f->j.attempted == f->j.verified && check(&f->j);
+}
+
+static int start(struct fixture *f)
+{
+	const struct s31_cal_ops ops = {
+		.ctx = f, .take = take, .drop = drop,
+		.verify = verify, .quiet = verify,
+	};
+
+	return s31_prepared_session_start(&f->session, &ops);
+}
+
+static void session_fault(struct fixture *f)
+{
+	unsigned int writes = f->writes;
+
+	CHECK(f->session.lease.phase == S31_CAL_QUARANTINED);
+	CHECK(s31_prepared_session_busy(&f->session));
+	CHECK(start(f) == -EIO);
+	CHECK(s31_prepared_session_verify(&f->session) == -EIO);
+	CHECK(s31_prepared_session_stop(&f->session) == -EIO);
+	CHECK(s31_prepared_session_owner_lost(&f->session) == -EIO);
+	CHECK(f->writes == writes);
+}
+
+static void session_lifecycle(unsigned int total)
+{
+	struct fixture f;
+	struct s31_cal_handle old;
+	unsigned int i, writes;
+
+	init(&f);
+	CHECK(!s31_prepared_session_busy(&f.session));
+	CHECK(s31_prepared_session_stop(&f.session) == -ESTALE);
+	CHECK(!s31_prepared_session_owner_lost(&f.session));
+	CHECK(!start(&f));
+	old = f.session.handle;
+	writes = f.writes;
+	CHECK(s31_prepared_session_busy(&f.session));
+	CHECK(start(&f) == -EBUSY);
+	/* Simulate two independent user observations, no owner transfer. */
+	CHECK(!s31_prepared_session_verify(&f.session));
+	CHECK(!s31_prepared_session_verify(&f.session));
+	CHECK(f.session.handle.owner == &f.session && f.writes == writes);
+	CHECK(f.actual[S31_PREP_CLK0] == 0x10201002);
+	CHECK(f.actual[S31_PREP_CLK1] == 0x003be5ff);
+	CHECK(!s31_prepared_session_stop(&f.session));
+	CHECK(!s31_prepared_session_busy(&f.session));
+	CHECK(!memcmp(f.actual, baseline, sizeof(baseline)));
+	CHECK(f.resets == 1 && f.writes == total);
+	CHECK(s31_prepared_session_stop(&f.session) == -ESTALE);
+	CHECK(!start(&f));
+	CHECK(s31_cal_check(&f.session.lease, old) == -ESTALE);
+	CHECK(s31_prepared_session_owner_lost(&f.session) == -EIO);
+	session_fault(&f);
+
+	init(&f);
+	CHECK(!start(&f));
+	f.actual[S31_PREP_CLK0] ^= BIT(31);
+	CHECK(s31_prepared_session_stop(&f.session) == -EIO);
+	session_fault(&f);
+
+	for (i = 1; i <= total; i++) {
+		init(&f);
+		f.fail_write = i;
+		CHECK(start(&f) || s31_prepared_session_stop(&f.session));
+		CHECK(f.writes == i && f.j.attempted != f.j.verified);
+		session_fault(&f);
+
+		init(&f);
+		f.drift_write = i;
+		CHECK(start(&f) || s31_prepared_session_stop(&f.session));
+		CHECK(f.writes == i && f.j.attempted != f.j.verified);
+		session_fault(&f);
+	}
+	printf("PASS: PREPARED-only session lifecycle + %u injected faults\n",
+	       2 * total);
+}
+
 int main(void)
 {
 	struct fixture f;
@@ -128,5 +228,6 @@ int main(void)
 	}
 	printf("PASS: prepared journal %u write failures + %u drift failures\n",
 	       total, total);
+	session_lifecycle(total);
 	return 0;
 }

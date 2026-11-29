@@ -949,7 +949,7 @@ static bool s31_icg_lp_reg(struct device *dev, unsigned int reg)
 
 struct s31_prepared_bench {
 	struct s31_prepared_journal journal;
-	struct s31_cal_lease lease;
+	struct s31_prepared_session session;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1055,9 +1055,9 @@ static int s31_prepared_verify(void *ctx)
 {
 	struct s31_prepared_bench *p = ctx;
 
-	if (!p->b->granted || p->lease.phase != S31_CAL_PREPARED ||
-	    p->lease.prefix != S31_CAL_RESOURCE_COUNT ||
-	    p->lease.last_call || p->lease.in_flight ||
+	if (!p->b->granted || p->session.lease.phase != S31_CAL_PREPARED ||
+	    p->session.lease.prefix != S31_CAL_RESOURCE_COUNT ||
+	    p->session.lease.last_call || p->session.lease.in_flight ||
 	    p->journal.verified != ARRAY_SIZE(s31_prepared_steps) ||
 	    p->journal.attempted != p->journal.verified ||
 	    p->journal.expected[S31_PREP_CLK0] != (S31_CAL_CLK0_BASE | S31_CAL_SEC_APB) ||
@@ -1082,7 +1082,6 @@ static int s31_prepared_run(struct device *dev, struct s31_icg_bench *b,
 		/* Applicable only to this no-call bench, never a general RF predicate. */
 		.verify = s31_prepared_verify, .quiet = s31_prepared_verify,
 	};
-	struct s31_cal_handle handle;
 	int ret;
 
 	p.pmu_clk = readl(b->pmu + S31_PMU_CLK_STATE0);
@@ -1096,28 +1095,29 @@ static int s31_prepared_run(struct device *dev, struct s31_icg_bench *b,
 	    !s31_prepared_check(&p.journal))
 		return -EAGAIN;
 
-	ret = s31_cal_acquire(&p.lease, &ops, &p, &handle);
+	ret = s31_prepared_session_start(&p.session, &ops);
 	if (ret == -EAGAIN)
 		return ret;
-	if (ret || ops.verify(&p) != 1)
+	if (ret)
 		goto fault;
 	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
 		 p.journal.expected[S31_PREP_CLK0], p.journal.expected[S31_PREP_CLK1]);
 	msleep(50);
-	if (ops.verify(&p) != 1 || s31_cal_release(&p.lease, handle))
+	if (s31_prepared_session_stop(&p.session))
 		goto fault;
 
-	if (p.lease.phase != S31_CAL_IDLE || p.lease.prefix || b->granted ||
+	if (s31_prepared_session_busy(&p.session) || b->granted ||
 	    p.journal.verified || p.journal.attempted || !s31_prepared_check(&p.journal))
 		goto fault;
 	dev_info(dev, "modem-prepared restored calls=0 sar-checks=%u\n", b->sar_checks);
 	return 0;
 
 fault:
-	s31_cal_fault(&p.lease);
+	/* Even an uncertain final IDLE baseline must latch a fault. */
+	s31_cal_fault(&p.session.lease);
 	s31_icg_bench_fault = true;
 	dev_err(dev, "modem-prepared fault prefix=%u attempted=%u verified=%u; retaining clocks\n",
-		p.lease.prefix, p.journal.attempted, p.journal.verified);
+		p.session.lease.prefix, p.journal.attempted, p.journal.verified);
 	return -EIO;
 }
 
