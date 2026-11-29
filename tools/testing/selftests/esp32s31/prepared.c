@@ -127,6 +127,7 @@ static void session_fault(struct fixture *f)
 
 	CHECK(f->session.lease.phase == S31_CAL_QUARANTINED);
 	CHECK(s31_prepared_session_busy(&f->session));
+	CHECK(!s31_prepared_session_disposable(&f->session, &f->j, false));
 	CHECK(start(f) == -EIO);
 	CHECK(s31_prepared_session_verify(&f->session) == -EIO);
 	CHECK(s31_prepared_session_stop(&f->session) == -EIO);
@@ -142,12 +143,18 @@ static void session_lifecycle(unsigned int total)
 
 	init(&f);
 	CHECK(!s31_prepared_session_busy(&f.session));
+	CHECK(s31_prepared_session_disposable(&f.session, &f.j, false));
+	CHECK(!s31_prepared_session_disposable(&f.session, &f.j, true));
+	f.j.attempted = 1;
+	CHECK(!s31_prepared_session_disposable(&f.session, &f.j, false));
+	f.j.attempted = 0;
 	CHECK(s31_prepared_session_stop(&f.session) == -ESTALE);
 	CHECK(!s31_prepared_session_owner_lost(&f.session));
 	CHECK(!start(&f));
 	old = f.session.handle;
 	writes = f.writes;
 	CHECK(s31_prepared_session_busy(&f.session));
+	CHECK(!s31_prepared_session_disposable(&f.session, &f.j, true));
 	CHECK(start(&f) == -EBUSY);
 	/* Simulate two independent user observations, no owner transfer. */
 	CHECK(!s31_prepared_session_verify(&f.session));
@@ -157,6 +164,7 @@ static void session_lifecycle(unsigned int total)
 	CHECK(f.actual[S31_PREP_CLK1] == 0x003be5ff);
 	CHECK(!s31_prepared_session_stop(&f.session));
 	CHECK(!s31_prepared_session_busy(&f.session));
+	CHECK(s31_prepared_session_disposable(&f.session, &f.j, false));
 	CHECK(!memcmp(f.actual, baseline, sizeof(baseline)));
 	CHECK(f.resets == 1 && f.writes == total);
 	CHECK(s31_prepared_session_stop(&f.session) == -ESTALE);

@@ -3,6 +3,7 @@
 
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -16,7 +17,9 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 
 #include "esp32s31-wifi-clock-lease.h"
@@ -30,6 +33,7 @@
 #define S31_MODEM_CONF_FIELDS	GENMASK(5, 0)
 
 static void __iomem *esp32s31_wifi_map_snapshot(struct platform_device *pdev,
+						struct device *claims,
 					       const char *name,
 					       resource_size_t start,
 					       resource_size_t size)
@@ -40,7 +44,7 @@ static void __iomem *esp32s31_wifi_map_snapshot(struct platform_device *pdev,
 	if (!res || res->start != start || resource_size(res) != size)
 		return ERR_PTR(-EINVAL);
 
-	return devm_ioremap_resource(&pdev->dev, res);
+	return devm_ioremap_resource(claims, res);
 }
 
 #define S31_PMU_ACTIVE_POWER	0x000
@@ -60,6 +64,10 @@ static void __iomem *esp32s31_wifi_map_snapshot(struct platform_device *pdev,
 #define S31_PMU_ICG_SWITCH	BIT(20)
 #define S31_PMU_STABLE_MAIN	0x08100800
 
+/* Serialize probe/remove and the independent experimental owner. */
+static DEFINE_MUTEX(s31_owner_lock);
+static struct device *s31_owner_dev;
+static struct platform_device *s31_owner_bound;
 static DEFINE_MUTEX(s31_icg_bench_lock);
 static bool s31_icg_bench_fault;
 
@@ -188,7 +196,8 @@ static int s31_sar_read(struct device *dev, struct s31_icg_bench *b,
 	return 0;
 }
 
-static int s31_sar_prepare(struct platform_device *pdev, struct s31_icg_bench *b)
+static int s31_sar_prepare(struct platform_device *pdev, struct device *claims,
+			   struct s31_icg_bench *b)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
@@ -227,8 +236,8 @@ static int s31_sar_prepare(struct platform_device *pdev, struct s31_icg_bench *b
 	    (aon_date & GENMASK(30, 0)) != 0x02507300 || reset & BIT(31))
 		return -EAGAIN;
 
-	b->lp_peri = esp32s31_wifi_map_snapshot(pdev, "lp-peri-clkrst",
-					       0x20710000, 0x400);
+	b->lp_peri = esp32s31_wifi_map_snapshot(pdev, claims, "lp-peri-clkrst",
+						0x20710000, 0x400);
 	if (IS_ERR(b->lp_peri))
 		return PTR_ERR(b->lp_peri);
 	lp_date = readl(b->lp_peri + 0x3fc);
@@ -240,7 +249,7 @@ static int s31_sar_prepare(struct platform_device *pdev, struct s31_icg_bench *b
 		return -EAGAIN;
 
 	b->xtal_snapshot = of_property_present(dev->of_node, "esp,modem-xtal-snapshot");
-	b->adc = esp32s31_wifi_map_snapshot(pdev, "adc", 0x20815000, 0x400);
+	b->adc = esp32s31_wifi_map_snapshot(pdev, claims, "adc", 0x20815000, 0x400);
 	if (IS_ERR(b->adc))
 		return PTR_ERR(b->adc);
 	return s31_sar_read(dev, b, "baseline", true);
@@ -948,6 +957,7 @@ static bool s31_icg_lp_reg(struct device *dev, unsigned int reg)
 }
 
 struct s31_prepared_bench {
+	struct s31_icg_bench backend;
 	struct s31_prepared_journal journal;
 	struct s31_prepared_session session;
 	struct device *dev;
@@ -1067,57 +1077,75 @@ static int s31_prepared_verify(void *ctx)
 	return s31_prepared_check(&p->journal) ? 1 : -EIO;
 }
 
-static int s31_prepared_run(struct device *dev, struct s31_icg_bench *b,
+static int s31_prepared_run(struct device *dev, struct device *claims,
+			    struct s31_icg_bench *b,
 			    void __iomem *sys, void __iomem *lp)
 {
-	struct s31_prepared_bench p = {
+	struct s31_prepared_bench local = {
 		.dev = dev, .b = b, .sys = sys, .lp = lp,
 		.journal = {
 			.expected = { [S31_PREP_CLK0] = S31_CAL_CLK0_BASE },
 			.check = s31_prepared_check, .write = s31_prepared_write,
 		},
 	};
-	const struct s31_cal_ops ops = {
-		.ctx = &p, .take = s31_prepared_take, .drop = s31_prepared_drop,
+	struct s31_prepared_bench *p = &local;
+	struct s31_cal_ops ops = {
+		.ctx = p, .take = s31_prepared_take, .drop = s31_prepared_drop,
 		/* Applicable only to this no-call bench, never a general RF predicate. */
 		.verify = s31_prepared_verify, .quiet = s31_prepared_verify,
 	};
 	int ret;
 
-	p.pmu_clk = readl(b->pmu + S31_PMU_CLK_STATE0);
-	p.pmu_power = readl(b->pmu + S31_PMU_PWR_STATE);
+	/*
+	 * In the owner experiment, never reference the probe stack or
+	 * platform device from retained callbacks. Allocate before writes.
+	 */
+	if (claims != dev) {
+		p = devm_kzalloc(claims, sizeof(*p), GFP_KERNEL);
+		if (!p)
+			return -ENOMEM;
+		*p = local;
+		p->backend = *b;
+		p->b = &p->backend;
+		p->dev = claims;
+		b = p->b;
+		ops.ctx = p;
+		dev_set_drvdata(claims, p);
+	}
+	p->pmu_clk = readl(b->pmu + S31_PMU_CLK_STATE0);
+	p->pmu_power = readl(b->pmu + S31_PMU_PWR_STATE);
 	if (!s31_fe_sar_baseline(b) || !b->xtal_snapshot ||
-	    p.pmu_clk & (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH) ||
-	    regmap_read(b->hp, S31_HP_MODEM_CTRL0, &p.ctrl) ||
-	    regmap_read(b->hp, S31_HP_MODEM_CONF, &p.journal.expected[S31_PREP_PLL]) ||
-	    (p.journal.expected[S31_PREP_PLL] & S31_MODEM_CONF_FIELDS) != 0x25 ||
-	    regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &p.xtal) ||
-	    !s31_prepared_check(&p.journal))
+	    p->pmu_clk & (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH) ||
+	    regmap_read(b->hp, S31_HP_MODEM_CTRL0, &p->ctrl) ||
+	    regmap_read(b->hp, S31_HP_MODEM_CONF, &p->journal.expected[S31_PREP_PLL]) ||
+	    (p->journal.expected[S31_PREP_PLL] & S31_MODEM_CONF_FIELDS) != 0x25 ||
+	    regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &p->xtal) ||
+	    !s31_prepared_check(&p->journal))
 		return -EAGAIN;
 
-	ret = s31_prepared_session_start(&p.session, &ops);
+	ret = s31_prepared_session_start(&p->session, &ops);
 	if (ret == -EAGAIN)
 		return ret;
 	if (ret)
 		goto fault;
 	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
-		 p.journal.expected[S31_PREP_CLK0], p.journal.expected[S31_PREP_CLK1]);
+		 p->journal.expected[S31_PREP_CLK0], p->journal.expected[S31_PREP_CLK1]);
 	msleep(50);
-	if (s31_prepared_session_stop(&p.session))
+	if (s31_prepared_session_stop(&p->session))
 		goto fault;
 
-	if (s31_prepared_session_busy(&p.session) || b->granted ||
-	    p.journal.verified || p.journal.attempted || !s31_prepared_check(&p.journal))
+	if (!s31_prepared_session_disposable(&p->session, &p->journal, b->granted) ||
+	    !s31_prepared_check(&p->journal))
 		goto fault;
 	dev_info(dev, "modem-prepared restored calls=0 sar-checks=%u\n", b->sar_checks);
 	return 0;
 
 fault:
 	/* Even an uncertain final IDLE baseline must latch a fault. */
-	s31_cal_fault(&p.session.lease);
+	s31_cal_fault(&p->session.lease);
 	s31_icg_bench_fault = true;
 	dev_err(dev, "modem-prepared fault prefix=%u attempted=%u verified=%u; retaining clocks\n",
-		p.session.lease.prefix, p.journal.attempted, p.journal.verified);
+		p->session.lease.prefix, p->journal.attempted, p->journal.verified);
 	return -EIO;
 }
 
@@ -1127,9 +1155,10 @@ fault:
  * other Linux claimants of these apertures; this is not a firmware grant.
  * Restrict to the observed inactive selector and known bench baseline.
  */
-static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
-			    void __iomem *pmu, void __iomem *syscon,
-			    void __iomem *lpcon, const int *irqs)
+static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims,
+			     struct regmap *hp,
+			     void __iomem *pmu, void __iomem *syscon,
+			     void __iomem *lpcon, const int *irqs)
 {
 	struct device *dev = &pdev->dev;
 	const struct regmap_config syscfg = {
@@ -1199,30 +1228,30 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct regmap *hp,
 		goto out;
 	}
 
-	b.map[0] = devm_regmap_init_mmio(dev, syscon, &syscfg);
+	b.map[0] = devm_regmap_init_mmio(claims, syscon, &syscfg);
 	if (IS_ERR(b.map[0])) {
 		ret = PTR_ERR(b.map[0]);
 		goto out;
 	}
-	b.map[1] = devm_regmap_init_mmio(dev, lpcon, &lpcfg);
+	b.map[1] = devm_regmap_init_mmio(claims, lpcon, &lpcfg);
 	if (IS_ERR(b.map[1])) {
 		ret = PTR_ERR(b.map[1]);
 		goto out;
 	}
 
-	ret = s31_sar_prepare(pdev, &b);
+	ret = s31_sar_prepare(pdev, claims, &b);
 	if (ret)
 		goto out;
 
 	/* The prepared dwell needs no transaction on the shared analog master. */
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
-		ret = s31_prepared_run(dev, &b, syscon, lpcon);
+		ret = s31_prepared_run(dev, claims, &b, syscon, lpcon);
 		goto out;
 	}
 
 	if (of_property_present(dev->of_node, "esp,modem-ana-read-bench")) {
-		b.ana = esp32s31_wifi_map_snapshot(pdev, "modem-ana",
-						  0x2010f800, 0x40);
+		b.ana = esp32s31_wifi_map_snapshot(pdev, claims, "modem-ana",
+						   0x2010f800, 0x40);
 		if (IS_ERR(b.ana)) {
 			ret = PTR_ERR(b.ana);
 			goto out;
@@ -1282,6 +1311,7 @@ out:
  * the modem windows; never switch power, reset or clock state here.
  */
 static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
+				     struct device *claims,
 				     struct regmap *hp, unsigned int ctrl,
 				     unsigned int conf, const int *irqs)
 {
@@ -1293,7 +1323,7 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 	if (!of_property_present(dev->of_node, "esp,modem-pmu-snapshot"))
 		return of_property_present(dev->of_node, "esp,modem-icg-bench") ? -EINVAL : 0;
 
-	pmu = esp32s31_wifi_map_snapshot(pdev, "pmu", 0x20704000, 0x400);
+	pmu = esp32s31_wifi_map_snapshot(pdev, claims, "pmu", 0x20704000, 0x400);
 	if (IS_ERR(pmu))
 		return PTR_ERR(pmu);
 
@@ -1317,12 +1347,12 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 	}
 
 	/* Do not map the modem apertures unless the above policy passed. */
-	syscon = esp32s31_wifi_map_snapshot(pdev, "modem-syscon",
-					     0x20109c00, 0x34);
+	syscon = esp32s31_wifi_map_snapshot(pdev, claims, "modem-syscon",
+					    0x20109c00, 0x34);
 	if (IS_ERR(syscon))
 		return PTR_ERR(syscon);
-	lpcon = esp32s31_wifi_map_snapshot(pdev, "modem-lpcon",
-					    0x2010f000, 0x5c);
+	lpcon = esp32s31_wifi_map_snapshot(pdev, claims, "modem-lpcon",
+					   0x2010f000, 0x5c);
 	if (IS_ERR(lpcon))
 		return PTR_ERR(lpcon);
 
@@ -1347,11 +1377,12 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 
 	dev_info(dev, "modem-window-snapshot clk0=%08x clk1=%08x sys_icg=%08x lp_clk=%08x lp_icg=%08x\n",
 		 sc0, sc1, sicg, lc, licg);
-	return s31_icg_bench_run(pdev, hp, pmu, syscon, lpcon, irqs);
+	return s31_icg_bench_run(pdev, claims, hp, pmu, syscon, lpcon, irqs);
 }
 
 /* Optional experimental diagnostic; do not touch clocks or reset here. */
 static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
+				       struct device *claims,
 				       const int *irqs)
 {
 	struct device *dev = &pdev->dev;
@@ -1425,7 +1456,7 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 		 !!(ctrl & S31_MODEM_BUS_GATE), (unsigned int)(conf & S31_MODEM_CONF_FIELDS),
 		 !!(conf & BIT(0)), !!(conf & BIT(1)), !!(conf & BIT(2)),
 		 !!(conf & BIT(3)), !!(conf & BIT(4)), !!(conf & BIT(5)));
-	return esp32s31_wifi_pmu_snapshot(pdev, map, ctrl, conf, irqs);
+	return esp32s31_wifi_pmu_snapshot(pdev, claims, map, ctrl, conf, irqs);
 }
 
 static const struct {
@@ -1575,7 +1606,8 @@ out:
 	return ret;
 }
 
-static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
+static int esp32s31_wifi_irq_probe_inner(struct platform_device *pdev,
+					 struct device *claims)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
@@ -1622,9 +1654,9 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 	 * actions on failure or unbind, not the OF IRQ-domain mappings.
 	 */
 	for (i = 0; i < ARRAY_SIZE(wifi_irqs); i++) {
-		ret = devm_request_irq(dev, irqs[i], esp32s31_wifi_irq,
+		ret = devm_request_irq(claims, irqs[i], esp32s31_wifi_irq,
 				       IRQF_NO_AUTOEN | IRQF_TRIGGER_HIGH,
-				       dev_name(dev), pdev);
+				       dev_name(claims), claims == dev ? (void *)pdev : claims);
 		if (ret)
 			return dev_err_probe(dev, ret, "cannot reserve %s IRQ\n",
 					     wifi_irqs[i].name);
@@ -1652,15 +1684,158 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		dev_info(dev, "%s source=%u virq=%d slot=%lu physical_masked=1\n",
 			 wifi_irqs[i].name, wifi_irqs[i].source, irqs[i], slots[i]);
 
-	ret = esp32s31_wifi_clock_snapshot(pdev, irqs);
+	/* In the owner experiment, finish ROM observation before any writes. */
+	if (claims != dev) {
+		ret = s31_rom_snapshot(pdev, irqs);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot read ROM snapshot\n");
+	}
+	ret = esp32s31_wifi_clock_snapshot(pdev, claims, irqs);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot read modem clock snapshot\n");
 
-	ret = s31_rom_snapshot(pdev, irqs);
-	if (ret)
-		return dev_err_probe(dev, ret, "cannot read ROM snapshot\n");
+	if (claims == dev) {
+		ret = s31_rom_snapshot(pdev, irqs);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot read ROM snapshot\n");
+	}
 
 	return 0;
+}
+
+/*
+ * The opt-in owner is a separate, driverless root device. Its devres are
+ * not released by failure or removal of the platform driver's binding.
+ * The early static DT, built-in code and permanent syscon/IRQ providers
+ * are prerequisites of this experiment, not a general hotplug contract.
+ * No RF execution or runtime acquisition is admitted by this patch.
+ */
+static int s31_owner_pm_event(struct notifier_block *nb, unsigned long event,
+			      void *unused)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		return NOTIFY_BAD;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static struct notifier_block s31_owner_pm_nb = {
+	.notifier_call = s31_owner_pm_event,
+};
+
+/*
+ * Registration alone cannot stop a sleep transition whose PREPARE
+ * notifiers already ran. Refuse rather than wait under the probe lock.
+ * The direct mutex reference is confined to the built-in experiment.
+ */
+static int s31_owner_register_pm(void)
+{
+#if defined(CONFIG_PM_SLEEP) && IS_BUILTIN(CONFIG_ESP32S31_WIFI_IRQ)
+	int ret;
+
+	if (!mutex_trylock(&system_transition_mutex))
+		return -EBUSY;
+	ret = register_pm_notifier(&s31_owner_pm_nb);
+	mutex_unlock(&system_transition_mutex);
+	return ret;
+#else
+	return register_pm_notifier(&s31_owner_pm_nb);
+#endif
+}
+
+static void s31_owner_detach(struct platform_device *pdev)
+{
+	struct device *claims = s31_owner_dev;
+	struct s31_prepared_bench *p;
+
+	lockdep_assert_held(&s31_owner_lock);
+	if (!claims || s31_owner_bound != pdev)
+		return;
+	s31_owner_bound = NULL;
+	p = dev_get_drvdata(claims);
+	if (p && !s31_prepared_session_disposable(&p->session, &p->journal,
+						  p->backend.granted)) {
+		s31_cal_fault(&p->session.lease);
+		s31_icg_bench_fault = true;
+	}
+	if (s31_icg_bench_fault) {
+		dev_err(claims, "prepared owner quarantined; resources pinned until reboot\n");
+		return;
+	}
+	/* Only the verified IDLE or pre-write refusal paths get here. */
+	dev_set_drvdata(claims, NULL);
+	devres_release_group(claims, claims);
+	root_device_unregister(claims);
+	s31_owner_dev = NULL;
+	unregister_pm_notifier(&s31_owner_pm_nb);
+}
+
+static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev, *claims;
+	bool owner = dev->of_node &&
+		of_property_present(dev->of_node, "esp,modem-prepared-owner-bench");
+	int ret;
+
+	mutex_lock(&s31_owner_lock);
+	if (s31_icg_bench_fault || s31_owner_dev) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!owner) {
+		ret = esp32s31_wifi_irq_probe_inner(pdev, dev);
+		goto out;
+	}
+
+	if (!IS_BUILTIN(CONFIG_ESP32S31_WIFI_IRQ) || IS_ENABLED(CONFIG_MODULES) ||
+	    IS_ENABLED(CONFIG_OF_DYNAMIC) || system_state != SYSTEM_SCHEDULING ||
+	    !of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench") ||
+	    !of_property_present(dev->of_node, "esp,modem-icg-bench") ||
+	    !of_property_present(dev->of_node, "esp,modem-pmu-snapshot")) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = s31_owner_register_pm();
+	if (ret)
+		goto out;
+	claims = root_device_register("esp32s31-wifi-irq-owner");
+	if (IS_ERR(claims)) {
+		ret = PTR_ERR(claims);
+		goto unregister_pm;
+	}
+	if (!devres_open_group(claims, claims, GFP_KERNEL)) {
+		ret = -ENOMEM;
+		root_device_unregister(claims);
+		goto unregister_pm;
+	}
+	s31_owner_dev = claims;
+	s31_owner_bound = pdev;
+	ret = esp32s31_wifi_irq_probe_inner(pdev, claims);
+	if (!ret && !dev_get_drvdata(claims))
+		ret = -EINVAL;
+	devres_close_group(claims, claims);
+	if (ret)
+		s31_owner_detach(pdev);
+	else
+		dev_info(claims, "prepared owner bound; suspend blocked until clean detach\n");
+	goto out;
+
+unregister_pm:
+	unregister_pm_notifier(&s31_owner_pm_nb);
+out:
+	mutex_unlock(&s31_owner_lock);
+	return ret;
+}
+
+static void esp32s31_wifi_irq_remove(struct platform_device *pdev)
+{
+	mutex_lock(&s31_owner_lock);
+	s31_owner_detach(pdev);
+	mutex_unlock(&s31_owner_lock);
 }
 
 static const struct of_device_id esp32s31_wifi_irq_match[] = {
@@ -1671,6 +1846,7 @@ MODULE_DEVICE_TABLE(of, esp32s31_wifi_irq_match);
 
 static struct platform_driver esp32s31_wifi_irq_driver = {
 	.probe = esp32s31_wifi_irq_probe,
+	.remove = esp32s31_wifi_irq_remove,
 	.driver = {
 		.name = "esp32s31-wifi-irq",
 		.of_match_table = esp32s31_wifi_irq_match,

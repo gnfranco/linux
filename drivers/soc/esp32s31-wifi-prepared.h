@@ -108,6 +108,15 @@ static inline bool s31_prepared_session_busy(const struct s31_prepared_session *
 	return s->lease.phase != S31_CAL_IDLE || s->lease.prefix;
 }
 
+/* No claim disposal after uncertain or incomplete restoration. */
+static inline bool
+s31_prepared_session_disposable(const struct s31_prepared_session *s,
+				const struct s31_prepared_journal *j, bool granted)
+{
+	return !s31_prepared_session_busy(s) && !s->handle.owner &&
+	       !j->attempted && !j->verified && !granted;
+}
+
 static inline int s31_prepared_session_verify(struct s31_prepared_session *s)
 {
 	struct s31_cal_lease *l = &s->lease;
