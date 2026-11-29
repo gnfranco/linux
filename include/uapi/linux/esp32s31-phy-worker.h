@@ -28,4 +28,6 @@
 
 #define S31_PHY_WORKER_FE_CLOCK	_IO(0xb7, 13)
 
+#define S31_PHY_WORKER_CLOCK_PAIR	_IO(0xb7, 14)
+
 #endif
