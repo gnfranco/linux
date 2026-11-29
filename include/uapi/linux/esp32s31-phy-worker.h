@@ -30,4 +30,6 @@
 
 #define S31_PHY_WORKER_CLOCK_PAIR	_IO(0xb7, 14)
 
+#define S31_PHY_WORKER_BIAS_READ	_IO(0xb7, 15)
+
 #endif
