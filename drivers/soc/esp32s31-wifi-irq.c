@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Experimental reservation of the two ESP32-S31 Wi-Fi group 1 IRQs. */
 
+#include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -79,7 +80,7 @@ struct s31_icg_bench {
 	bool granted;
 	u32 active_code, sys_bits;
 	unsigned int sar_checks;
-	bool xtal_snapshot;
+	bool xtal_snapshot, pau_snapshot;
 	struct regmap *lp_aon;
 	void __iomem *lp_peri, *adc, *ana;
 	u32 sar_clk, sar_date, sar_words[10];
@@ -1263,6 +1264,76 @@ static void s31_ana_clock_log(struct device *dev, struct s31_prepared_bench *p,
 		 v.lp_map, v.lp_reset, v.ana_power, v.state, v.pll_state);
 }
 
+/*
+ * PAU can issue register writes independently of the HP CPUs. Observe
+ * only the already accessible HP and PMU control windows. Neither
+ * a disabled transition nor a clock/reset configuration proves
+ * exclusion of the PAU or its LP-owned descriptor list.
+ */
+#define S31_HP_REGDMA_CTRL	0x080
+#define S31_REGDMA_CLK_EN	BIT(0)
+#define S31_REGDMA_RST_EN	BIT(1)
+#define S31_PMU_ACTIVE_BACKUP	0x024
+#define S31_PMU_MODEM_BACKUP	0x064
+#define S31_PMU_SLEEP_BACKUP	0x0a4
+#define S31_PMU_ACTIVE_BACKUP_EN	(BIT(29) | BIT(30) | BIT(11) | BIT(12))
+#define S31_PMU_MODEM_BACKUP_EN	(BIT(29) | BIT(11))
+#define S31_PMU_SLEEP_BACKUP_EN	(BIT(30) | BIT(31) | BIT(12) | BIT(13))
+#define S31_PMU_BACKUP_STATE	GENMASK(17, 13)
+
+struct s31_pau_sample {
+	u32 ctrl, active, modem, sleep, state;
+};
+
+static int s31_pau_read(struct s31_prepared_bench *p, struct s31_pau_sample *v)
+{
+	if (regmap_read(p->b->hp, S31_HP_REGDMA_CTRL, &v->ctrl))
+		return -EAGAIN;
+	v->active = readl(p->b->pmu + S31_PMU_ACTIVE_BACKUP);
+	v->modem = readl(p->b->pmu + S31_PMU_MODEM_BACKUP);
+	v->sleep = readl(p->b->pmu + S31_PMU_SLEEP_BACKUP);
+	v->state = readl(p->b->pmu + S31_PMU_PWR_STATE);
+	if (v->ctrl == U32_MAX || v->active == U32_MAX || v->modem == U32_MAX ||
+	    v->sleep == U32_MAX || v->state == U32_MAX)
+		return -EAGAIN;
+	return 0;
+}
+
+static int s31_pau_observe(struct s31_prepared_bench *p, struct s31_pau_sample *v)
+{
+	struct s31_pau_sample second;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!p->b->pau_snapshot || !s31_prepared_check_hw(&p->journal) ||
+	    s31_pau_read(p, v) || s31_pau_read(p, &second) ||
+	    memcmp(v, &second, sizeof(*v)) ||
+	    !s31_prepared_check_hw(&p->journal))
+		return -EAGAIN;
+	return 0;
+}
+
+static bool s31_pau_transition_enabled(const struct s31_pau_sample *v)
+{
+	return (v->active & S31_PMU_ACTIVE_BACKUP_EN) ||
+	       (v->modem & S31_PMU_MODEM_BACKUP_EN) ||
+	       (v->sleep & S31_PMU_SLEEP_BACKUP_EN);
+}
+
+static void s31_pau_log(struct device *dev, struct s31_prepared_bench *p,
+			const char *phase)
+{
+	struct s31_pau_sample v;
+
+	if (!p->b->pau_snapshot)
+		return;
+	if (s31_pau_observe(p, &v)) {
+		dev_info(dev, "modem-pau %s unstable\n", phase);
+		return;
+	}
+	dev_info(dev, "modem-pau %s ctrl=%08x active=%08x modem=%08x sleep=%08x state=%08x\n",
+		 phase, v.ctrl, v.active, v.modem, v.sleep, v.state);
+}
+
 static int s31_prepared_run(struct device *dev, struct device *claims,
 			    struct s31_icg_bench *b,
 			    void __iomem *sys, void __iomem *lp)
@@ -1314,6 +1385,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		s31_prepared_lp_log(dev, b, "baseline");
 
 	s31_ana_clock_log(dev, p, "baseline");
+	s31_pau_log(dev, p, "baseline");
 	ret = s31_prepared_session_start(&p->session, &ops);
 	if (ret == -EAGAIN)
 		return ret;
@@ -1322,6 +1394,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
 		 p->journal.expected[S31_PREP_CLK0], p->journal.expected[S31_PREP_CLK1]);
 	s31_ana_clock_log(dev, p, "held");
+	s31_pau_log(dev, p, "held");
 	if (b->ana && s31_prepared_ana_sample(p, ana_start))
 		goto fault;
 	msleep(50);
@@ -1347,6 +1420,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 	if (claims != dev)
 		s31_prepared_lp_log(dev, b, "restored");
 	s31_ana_clock_log(dev, p, "restored");
+	s31_pau_log(dev, p, "restored");
 	dev_info(dev, "modem-prepared restored calls=0 sar-checks=%u\n", b->sar_checks);
 	return 0;
 
@@ -1402,6 +1476,7 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 	bool pll = of_property_present(dev->of_node, "esp,modem-pll-bench");
 	int ret;
 
+	b.pau_snapshot = of_property_present(dev->of_node, "esp,modem-pau-snapshot");
 	b.sys_bits = S31_ICG_SYS_BITS;
 	if (of_property_present(dev->of_node, "esp,modem-cal-clock-bench"))
 		b.sys_bits |= S31_ICG_CAL_BITS;
@@ -1611,6 +1686,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-pau-snapshot") &&
+	    !of_property_present(dev->of_node, "esp,modem-prepared-ana-snapshot"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-prepared-ana-snapshot") &&
 	    (claims == dev || IS_ENABLED(CONFIG_DEVMEM) || IS_ENABLED(CONFIG_DEBUG_FS) ||
@@ -2066,6 +2145,33 @@ out:
 }
 static DEVICE_ATTR_ADMIN_RO(analog_clock_audit);
 
+/* Control-plane telemetry; no PAU or LP_SYS MMIO access is permitted. */
+static ssize_t pau_audit_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct s31_prepared_bench *p;
+	struct s31_pau_sample v;
+	ssize_t ret = -EAGAIN;
+
+	mutex_lock(&s31_icg_bench_lock);
+	p = dev_get_drvdata(dev);
+	if (system_state != SYSTEM_RUNNING || !p ||
+	    !s31_prepared_session_disposable(&p->session, &p->journal,
+					      p->backend.granted) ||
+	    s31_pau_observe(p, &v))
+		goto out;
+	ret = sysfs_emit(buf,
+			 "idle_baseline=1 ctrl=%08x active=%08x modem=%08x sleep=%08x state=%08x clock_en=%u reset_en=%u transition_en=%u backup_state=%u pau_exclusion=not_established link_head=not_observed\n",
+			 v.ctrl, v.active, v.modem, v.sleep, v.state,
+			 !!(v.ctrl & S31_REGDMA_CLK_EN), !!(v.ctrl & S31_REGDMA_RST_EN),
+			 s31_pau_transition_enabled(&v),
+			 (unsigned int)FIELD_GET(S31_PMU_BACKUP_STATE, v.state));
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+static DEVICE_ATTR_ADMIN_RO(pau_audit);
+
 static struct attribute *s31_owner_analog_clock_attrs[] = {
 	&dev_attr_analog_clock_audit.attr,
 	NULL,
@@ -2073,6 +2179,15 @@ static struct attribute *s31_owner_analog_clock_attrs[] = {
 
 static const struct attribute_group s31_owner_analog_clock_group = {
 	.attrs = s31_owner_analog_clock_attrs,
+};
+
+static struct attribute *s31_owner_pau_attrs[] = {
+	&dev_attr_pau_audit.attr,
+	NULL,
+};
+
+static const struct attribute_group s31_owner_pau_group = {
+	.attrs = s31_owner_pau_attrs,
 };
 
 static struct attribute *s31_owner_audit_attrs[] = {
@@ -2131,6 +2246,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		ret = devm_device_add_group(claims, &s31_owner_audit_group);
 	if (!ret && ((struct s31_prepared_bench *)dev_get_drvdata(claims))->b->ana)
 		ret = devm_device_add_group(claims, &s31_owner_analog_clock_group);
+	if (!ret && ((struct s31_prepared_bench *)dev_get_drvdata(claims))->b->pau_snapshot)
+		ret = devm_device_add_group(claims, &s31_owner_pau_group);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);
