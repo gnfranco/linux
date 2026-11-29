@@ -3,12 +3,14 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/limits.h>
 #include <linux/irq.h>
 #include <linux/mfd/syscon.h>
@@ -24,7 +26,9 @@
 #include <linux/uaccess.h>
 
 #include "esp32s31-wifi-clock-lease.h"
-#include "esp32s31-wifi-prepared.h"
+#include "esp32s31-wifi-runtime.h"
+
+#define S31_RUNTIME_NEGATIVE_DT "esp,modem-runtime-negative-control"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -970,6 +974,8 @@ struct s31_prepared_bench {
 	struct s31_icg_bench backend;
 	struct s31_prepared_journal journal;
 	struct s31_prepared_session session;
+	struct s31_runtime *runtime;
+	int last_start;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1334,6 +1340,60 @@ static void s31_pau_log(struct device *dev, struct s31_prepared_bench *p,
 		 phase, v.ctrl, v.active, v.modem, v.sleep, v.state);
 }
 
+/* No external reservation producer exists for this profile. */
+static int s31_runtime_no_grant(void *ctx)
+{
+	return 0;
+}
+
+static int s31_runtime_idle_baseline(void *ctx)
+{
+	struct s31_prepared_bench *p = ctx;
+
+	return !p->b->granted && s31_prepared_check_hw(&p->journal);
+}
+
+/* start requires complete ops, even for refusal. Keep the backend inert. */
+static int s31_runtime_no_resource(void *ctx, enum s31_cal_resource resource)
+{
+	return -EOPNOTSUPP;
+}
+
+static __u64 s31_runtime_now_ms(void *ctx)
+{
+	return ktime_to_ms(ktime_get());
+}
+
+static int s31_runtime_no_arm(void *ctx, __u64 generation, __u64 deadline_ms)
+{
+	return -EOPNOTSUPP;
+}
+
+static int s31_runtime_negative_init(struct s31_prepared_bench *p)
+{
+	struct s31_runtime *r;
+
+	r = devm_kzalloc(p->dev, sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+
+	r->ops.resource.ctx = p;
+	r->ops.resource.take = s31_runtime_no_resource;
+	r->ops.resource.drop = s31_runtime_no_resource;
+	r->ops.resource.verify = s31_runtime_no_grant;
+	r->ops.resource.quiet = s31_runtime_no_grant;
+	r->ops.grant = s31_runtime_no_grant;
+	r->ops.idle = s31_runtime_idle_baseline;
+	r->ops.now_ms = s31_runtime_now_ms;
+	r->ops.arm = s31_runtime_no_arm;
+	r->journal = &p->journal;
+	if (!s31_runtime_idle(r))
+		return -EAGAIN;
+	p->last_start = -ENODATA;
+	p->runtime = r;
+	return 0;
+}
+
 static int s31_prepared_run(struct device *dev, struct device *claims,
 			    struct s31_icg_bench *b,
 			    void __iomem *sys, void __iomem *lp)
@@ -1342,7 +1402,6 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		.dev = dev, .b = b, .sys = sys, .lp = lp,
 		.journal = {
 			.expected = { [S31_PREP_CLK0] = S31_CAL_CLK0_BASE },
-			.check = s31_prepared_check, .write = s31_prepared_write,
 		},
 	};
 	struct s31_prepared_bench *p = &local;
@@ -1386,6 +1445,11 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 
 	s31_ana_clock_log(dev, p, "baseline");
 	s31_pau_log(dev, p, "baseline");
+	if (of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
+		return s31_runtime_negative_init(p);
+
+	p->journal.check = s31_prepared_check;
+	p->journal.write = s31_prepared_write;
 	ret = s31_prepared_session_start(&p->session, &ops);
 	if (ret == -EAGAIN)
 		return ret;
@@ -1675,17 +1739,21 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 	return s31_icg_bench_run(pdev, claims, hp, pmu, syscon, lpcon, irqs);
 }
 
-/* Optional experimental diagnostic; do not touch clocks or reset here. */
-static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
-				       struct device *claims,
-				       const int *irqs)
+/* Validate the profile before IRQ lookups can program a route. */
+static int s31_check_profile(struct device *dev, struct device *claims)
 {
-	struct device *dev = &pdev->dev;
-	struct device_node *np;
-	struct resource res;
-	struct regmap *map;
-	unsigned int ctrl, conf;
-	int ret;
+	if (of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT) &&
+	    (claims == dev || !IS_ENABLED(CONFIG_RISCV_EXPERIMENTAL_F_ONLY) ||
+	     !IS_ENABLED(CONFIG_SMP) || !IS_ENABLED(CONFIG_MMU) ||
+	     !IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_SYSFS) ||
+	     IS_ENABLED(CONFIG_BT) ||
+	     IS_ENABLED(CONFIG_REMOTEPROC) || IS_ENABLED(CONFIG_UIO) ||
+	     IS_ENABLED(CONFIG_KEXEC) || IS_ENABLED(CONFIG_CPU_IDLE) ||
+	     !of_property_present(dev->of_node, "esp,modem-pau-snapshot") ||
+	     !of_property_present(dev->of_node, "esp,modem-icg-select-bench") ||
+	     !of_property_present(dev->of_node, "esp,modem-hp-clkrst") ||
+	     !of_property_present(dev->of_node, "esp,modem-lp-aon-clkrst")))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-pau-snapshot") &&
 	    !of_property_present(dev->of_node, "esp,modem-prepared-ana-snapshot"))
@@ -1731,6 +1799,21 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	    (!of_property_present(dev->of_node, "esp,modem-pll-bench") ||
 	     !of_property_present(dev->of_node, "esp,modem-icg-bench")))
 		return -EINVAL;
+
+	return 0;
+}
+
+/* Optional experimental diagnostic; do not touch clocks or reset here. */
+static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
+					struct device *claims,
+					const int *irqs)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np;
+	struct resource res;
+	struct regmap *map;
+	unsigned int ctrl, conf;
+	int ret;
 
 	if (!of_property_present(dev->of_node, "esp,modem-hp-clkrst"))
 		return of_property_present(dev->of_node, "esp,modem-icg-bench") ? -EINVAL : 0;
@@ -1925,6 +2008,10 @@ static int esp32s31_wifi_irq_probe_inner(struct platform_device *pdev,
 	    of_property_count_strings(np, "interrupt-names") != ARRAY_SIZE(wifi_irqs))
 		return dev_err_probe(dev, -EINVAL, "expected MAC and PWR interrupts\n");
 
+	ret = s31_check_profile(dev, claims);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid modem profile\n");
+
 	/* Check both specifiers before a name lookup can allocate a route. */
 	for (i = 0; i < ARRAY_SIZE(wifi_irqs); i++) {
 		index = of_property_match_string(np, "interrupt-names", wifi_irqs[i].name);
@@ -2062,8 +2149,11 @@ static void s31_owner_detach(struct platform_device *pdev)
 	s31_owner_bound = NULL;
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(claims);
-	if (p && !s31_prepared_session_disposable(&p->session, &p->journal,
-						  p->backend.granted)) {
+	if (p && p->runtime) {
+		if (s31_runtime_detach(p->runtime))
+			s31_icg_bench_fault = true;
+	} else if (p && !s31_prepared_session_disposable(&p->session, &p->journal,
+							 p->backend.granted)) {
 		s31_cal_fault(&p->session.lease);
 		s31_icg_bench_fault = true;
 	}
@@ -2081,6 +2171,14 @@ static void s31_owner_detach(struct platform_device *pdev)
 	unregister_pm_notifier(&s31_owner_pm_nb);
 }
 
+static bool s31_owner_disposable(struct s31_prepared_bench *p)
+{
+	if (p->runtime && p->runtime->closed)
+		return false;
+	return s31_prepared_session_disposable(p->runtime ? &p->runtime->session : &p->session,
+					       &p->journal, p->b->granted);
+}
+
 /*
  * A fixed, read-only snapshot of a verified IDLE owner. No user-supplied
  * addresses, no clock changes, no grant or RF-quiescence claim.
@@ -2096,8 +2194,7 @@ static ssize_t runtime_audit_show(struct device *dev,
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(dev);
 	if (system_state != SYSTEM_RUNNING || !p ||
-	    !s31_prepared_session_disposable(&p->session, &p->journal,
-					      p->backend.granted) ||
+	    !s31_owner_disposable(p) ||
 	    !s31_prepared_check_hw(&p->journal) ||
 	    s31_prepared_lp_sample(&p->backend, &sample) ||
 	    !s31_prepared_check_hw(&p->journal))
@@ -2131,8 +2228,7 @@ static ssize_t analog_clock_audit_show(struct device *dev,
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(dev);
 	if (system_state != SYSTEM_RUNNING || !p ||
-	    !s31_prepared_session_disposable(&p->session, &p->journal,
-					      p->backend.granted) ||
+	    !s31_owner_disposable(p) ||
 	    s31_ana_clock_observe(p, &v))
 		goto out;
 	ret = sysfs_emit(buf,
@@ -2156,8 +2252,7 @@ static ssize_t pau_audit_show(struct device *dev,
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(dev);
 	if (system_state != SYSTEM_RUNNING || !p ||
-	    !s31_prepared_session_disposable(&p->session, &p->journal,
-					      p->backend.granted) ||
+	    !s31_owner_disposable(p) ||
 	    s31_pau_observe(p, &v))
 		goto out;
 	ret = sysfs_emit(buf,
@@ -2171,6 +2266,62 @@ out:
 	return ret;
 }
 static DEVICE_ATTR_ADMIN_RO(pau_audit);
+
+static ssize_t hold_once_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct s31_prepared_bench *p;
+	int ret = -ENODEV;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if ((count != 1 && count != 2) || buf[0] != '1' || (count == 2 && buf[1] != '\n'))
+		return -EINVAL;
+
+	mutex_lock(&s31_icg_bench_lock);
+	p = dev_get_drvdata(dev);
+	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed) {
+		ret = s31_runtime_start(p->runtime);
+		p->last_start = ret;
+	}
+	mutex_unlock(&s31_icg_bench_lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(hold_once);
+
+static ssize_t hold_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct s31_prepared_bench *p;
+	struct s31_runtime *r;
+	ssize_t ret = -ENODEV;
+
+	mutex_lock(&s31_icg_bench_lock);
+	p = dev_get_drvdata(dev);
+	if (system_state != SYSTEM_RUNNING || !p || !p->runtime || p->runtime->closed)
+		goto out;
+	r = p->runtime;
+	ret = sysfs_emit(buf,
+			 "refused=%u last_start=%d phase=%u generation=%llu attempted=%u verified=%u idle_baseline=%u\n",
+			 p->last_start == -EAGAIN, p->last_start, r->session.lease.phase,
+			 r->session.lease.live.generation, p->journal.attempted,
+			 p->journal.verified, s31_runtime_idle(r));
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+static DEVICE_ATTR_ADMIN_RO(hold_status);
+
+static struct attribute *s31_negative_attrs[] = {
+	&dev_attr_hold_once.attr,
+	&dev_attr_hold_status.attr,
+	NULL,
+};
+
+static const struct attribute_group s31_negative_group = {
+	.attrs = s31_negative_attrs,
+};
 
 static struct attribute *s31_owner_analog_clock_attrs[] = {
 	&dev_attr_analog_clock_audit.attr,
@@ -2248,6 +2399,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		ret = devm_device_add_group(claims, &s31_owner_analog_clock_group);
 	if (!ret && ((struct s31_prepared_bench *)dev_get_drvdata(claims))->b->pau_snapshot)
 		ret = devm_device_add_group(claims, &s31_owner_pau_group);
+	if (!ret && of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
+		ret = devm_device_add_group(claims, &s31_negative_group);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);
