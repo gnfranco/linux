@@ -1131,6 +1131,74 @@ static int s31_prepared_verify(void *ctx)
 	return s31_prepared_check(&p->journal) ? 1 : -EIO;
 }
 
+/*
+ * Observe the already qualified controller window only while the complete
+ * PREPARED clock policy holds. No CTRL/selector/route write, no reset,
+ * no access to the distinct LP master, no runtime grant.
+ */
+enum s31_ana_observed {
+	S31_ANA_OBS_DATE, S31_ANA_OBS_CTRL0, S31_ANA_OBS_CTRL1,
+	S31_ANA_OBS_TIMING0, S31_ANA_OBS_TIMING1, S31_ANA_OBS_BURST,
+	S31_ANA_OBS_CFG, S31_ANA_OBS_ROUTE, S31_ANA_OBS_ARB,
+	S31_ANA_OBS_COUNT,
+};
+
+/* A matching idle sample is an observation, never an ownership grant. */
+static bool s31_prepared_ana_samples_match(const u32 *first, const u32 *second)
+{
+	unsigned int i;
+
+	for (i = 0; i < S31_ANA_OBS_COUNT; i++)
+		if (first[i] == U32_MAX || first[i] != second[i])
+			return false;
+
+	return (first[S31_ANA_OBS_DATE] & GENMASK(27, 0)) == S31_ANA_DATE_ID &&
+	       !((first[S31_ANA_OBS_CTRL0] | first[S31_ANA_OBS_CTRL1]) & S31_ANA_BUSY) &&
+	       !(first[S31_ANA_OBS_BURST] & (BIT(1) | BIT(2))) &&
+	       !(first[S31_ANA_OBS_ARB] & S31_ANA_ARB_DIS);
+}
+
+static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
+{
+	static const unsigned int offsets[S31_ANA_OBS_COUNT] = {
+		[S31_ANA_OBS_DATE] = S31_ANA_DATE,
+		[S31_ANA_OBS_CTRL0] = 0x00,
+		[S31_ANA_OBS_CTRL1] = 0x04,
+		[S31_ANA_OBS_TIMING0] = 0x08,
+		[S31_ANA_OBS_TIMING1] = 0x0c,
+		[S31_ANA_OBS_BURST] = 0x14,
+		[S31_ANA_OBS_CFG] = S31_ANA_CONF1,
+		[S31_ANA_OBS_ROUTE] = S31_ANA_CONF2,
+		[S31_ANA_OBS_ARB] = 0x2c,
+	};
+	void __iomem *ana = p->b->ana;
+	u32 second[S31_ANA_OBS_COUNT];
+	unsigned int i;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!ana || s31_prepared_session_verify(&p->session) ||
+	    readl(p->b->pmu + 0x208) != 0x40000000)
+		return -EIO;
+	sample[S31_ANA_OBS_DATE] = readl(ana + S31_ANA_DATE);
+	if ((sample[S31_ANA_OBS_DATE] & GENMASK(27, 0)) != S31_ANA_DATE_ID)
+		return -EIO;
+	for (i = 1; i < ARRAY_SIZE(offsets); i++)
+		sample[i] = readl(ana + offsets[i]);
+	if (s31_prepared_session_verify(&p->session) ||
+	    readl(p->b->pmu + 0x208) != 0x40000000)
+		return -EIO;
+	second[S31_ANA_OBS_DATE] = readl(ana + S31_ANA_DATE);
+	if ((second[S31_ANA_OBS_DATE] & GENMASK(27, 0)) != S31_ANA_DATE_ID)
+		return -EIO;
+	for (i = 1; i < ARRAY_SIZE(offsets); i++)
+		second[i] = readl(ana + offsets[i]);
+	if (!s31_prepared_ana_samples_match(sample, second) ||
+	    readl(p->b->pmu + 0x208) != 0x40000000 ||
+	    s31_prepared_session_verify(&p->session))
+		return -EIO;
+	return 0;
+}
+
 static int s31_prepared_run(struct device *dev, struct device *claims,
 			    struct s31_icg_bench *b,
 			    void __iomem *sys, void __iomem *lp)
@@ -1148,6 +1216,7 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		/* Applicable only to this no-call bench, never a general RF predicate. */
 		.verify = s31_prepared_verify, .quiet = s31_prepared_verify,
 	};
+	u32 ana_start[S31_ANA_OBS_COUNT], ana_end[S31_ANA_OBS_COUNT];
 	int ret;
 
 	/*
@@ -1187,7 +1256,20 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		goto fault;
 	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
 		 p->journal.expected[S31_PREP_CLK0], p->journal.expected[S31_PREP_CLK1]);
+	if (b->ana && s31_prepared_ana_sample(p, ana_start))
+		goto fault;
 	msleep(50);
+	if (b->ana) {
+		if (s31_prepared_ana_sample(p, ana_end) ||
+		    memcmp(ana_start, ana_end, sizeof(ana_start)))
+			goto fault;
+		dev_info(dev, "modem-ana-prepared date=%08x ctrl=%08x/%08x cfg=%08x route=%08x arb=%08x burst=%08x timing=%08x/%08x\n",
+			 ana_end[S31_ANA_OBS_DATE], ana_end[S31_ANA_OBS_CTRL0],
+			 ana_end[S31_ANA_OBS_CTRL1], ana_end[S31_ANA_OBS_CFG],
+			 ana_end[S31_ANA_OBS_ROUTE], ana_end[S31_ANA_OBS_ARB],
+			 ana_end[S31_ANA_OBS_BURST], ana_end[S31_ANA_OBS_TIMING0],
+			 ana_end[S31_ANA_OBS_TIMING1]);
+	}
 	if (claims != dev)
 		s31_prepared_lp_log(dev, b, "held");
 	if (s31_prepared_session_stop(&p->session))
@@ -1303,6 +1385,16 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 	ret = s31_sar_prepare(pdev, claims, &b);
 	if (ret)
 		goto out;
+
+	/* Map before acquisition; do not read until the PREPARED policy holds. */
+	if (of_property_present(dev->of_node, "esp,modem-prepared-ana-snapshot")) {
+		b.ana = esp32s31_wifi_map_snapshot(pdev, claims, "modem-ana",
+						   0x2010f800, 0x40);
+		if (IS_ERR(b.ana)) {
+			ret = PTR_ERR(b.ana);
+			goto out;
+		}
+	}
 
 	/* The prepared dwell needs no transaction on the shared analog master. */
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
@@ -1452,6 +1544,11 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-prepared-ana-snapshot") &&
+	    (claims == dev || IS_ENABLED(CONFIG_DEVMEM) || IS_ENABLED(CONFIG_DEBUG_FS) ||
+	     !of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench") &&
 	    (system_state != SYSTEM_SCHEDULING || IS_ENABLED(CONFIG_IIO) ||
