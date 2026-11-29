@@ -92,6 +92,15 @@ static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
  * LP force and clock configuration are prerequisites, not idle proof.
  */
 #define S31_PMU_LPPERIPH	0x138
+/* LP CPU observation only; force-stall is not an ownership grant. */
+#define S31_PMU_LP_CPU_PWR0	0x1ac
+#define S31_PMU_LP_CPU_PWR2	0x1b4
+#define S31_LP_CPU_WAITI_RDY	BIT(0)
+#define S31_LP_CPU_STALL_RDY	BIT(1)
+#define S31_LP_CPU_FORCE_STALL	BIT(18)
+#define S31_LP_CPU_CTRL		0x004
+#define S31_LP_CPU_CLK_FORCE	BIT(30)
+
 #define S31_LP_ADC_CTRL		0x020
 #define S31_LP_ADC_CLK_EN	BIT(30)
 #define S31_LP_ADC_RST		BIT(31)
@@ -966,7 +975,8 @@ struct s31_prepared_bench {
 	u32 ctrl, xtal, pmu_clk, pmu_power;
 };
 
-static int s31_prepared_check(struct s31_prepared_journal *j)
+/* Observations only. The caller must enforce the phase-specific policy. */
+static int s31_prepared_check_hw(struct s31_prepared_journal *j)
 {
 	struct s31_prepared_bench *p = container_of(j, struct s31_prepared_bench, journal);
 	struct s31_icg_bench *b = p->b;
@@ -976,8 +986,7 @@ static int s31_prepared_check(struct s31_prepared_journal *j)
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if (w[S31_PREP_SELECT])
 		state |= S31_PMU_STATE_ACTIVE | S31_PMU_ICG_SWITCH;
-	if (system_state != SYSTEM_SCHEDULING || IS_ENABLED(CONFIG_IIO) ||
-	    s31_icg_bench_fault ||
+	if (IS_ENABLED(CONFIG_IIO) || s31_icg_bench_fault ||
 	    !s31_icg_bench_base_policy_conf(b, w[S31_PREP_PLL] & S31_MODEM_CONF_FIELDS) ||
 	    regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) || conf != w[S31_PREP_PLL] ||
 	    regmap_read(b->hp, S31_HP_MODEM_CTRL0, &ctrl) || ctrl != p->ctrl ||
@@ -999,6 +1008,51 @@ static int s31_prepared_check(struct s31_prepared_journal *j)
 		readl(p->sys + S31_MODEM_RST_CONF) == w[S31_PREP_RESET]) &&
 	       !regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &xtal) && xtal == p->xtal &&
 	       !s31_sar_read(p->dev, b, "prepared-check", false);
+}
+
+/* The write journal remains strictly boot-only. */
+static int s31_prepared_check(struct s31_prepared_journal *j)
+{
+	return system_state == SYSTEM_SCHEDULING && s31_prepared_check_hw(j);
+}
+
+struct s31_lp_sample {
+	u32 pwr0, wakeup, cpu_ctrl;
+};
+
+static int s31_prepared_lp_sample(struct s31_icg_bench *b,
+				  struct s31_lp_sample *sample)
+{
+	if (!b->lp_peri || readl(b->pmu + S31_PMU_LPPERIPH) != S31_PMU_FORCE_ON)
+		return -EAGAIN;
+
+	sample->pwr0 = readl(b->pmu + S31_PMU_LP_CPU_PWR0);
+	sample->wakeup = readl(b->pmu + S31_PMU_LP_CPU_PWR2);
+	sample->cpu_ctrl = readl(b->lp_peri + S31_LP_CPU_CTRL);
+
+	if (sample->pwr0 == U32_MAX || sample->wakeup == U32_MAX ||
+	    sample->cpu_ctrl == U32_MAX ||
+	    sample->pwr0 != readl(b->pmu + S31_PMU_LP_CPU_PWR0) ||
+	    sample->wakeup != readl(b->pmu + S31_PMU_LP_CPU_PWR2) ||
+	    sample->cpu_ctrl != readl(b->lp_peri + S31_LP_CPU_CTRL) ||
+	    readl(b->pmu + S31_PMU_LPPERIPH) != S31_PMU_FORCE_ON)
+		return -EAGAIN;
+
+	return 0;
+}
+
+static void s31_prepared_lp_log(struct device *dev, struct s31_icg_bench *b,
+				const char *phase)
+{
+	struct s31_lp_sample sample;
+
+	if (s31_prepared_lp_sample(b, &sample)) {
+		dev_info(dev, "modem-lp-cpu %s unstable\n", phase);
+		return;
+	}
+
+	dev_info(dev, "modem-lp-cpu %s pwr0=%08x wakeup=%08x ctrl=%08x\n",
+		 phase, sample.pwr0, sample.wakeup, sample.cpu_ctrl);
 }
 
 static int s31_prepared_write(struct s31_prepared_journal *j,
@@ -1123,6 +1177,9 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 	    !s31_prepared_check(&p->journal))
 		return -EAGAIN;
 
+	if (claims != dev)
+		s31_prepared_lp_log(dev, b, "baseline");
+
 	ret = s31_prepared_session_start(&p->session, &ops);
 	if (ret == -EAGAIN)
 		return ret;
@@ -1131,12 +1188,16 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 	dev_info(dev, "modem-prepared held clk0=%08x clk1=%08x dwell=50ms\n",
 		 p->journal.expected[S31_PREP_CLK0], p->journal.expected[S31_PREP_CLK1]);
 	msleep(50);
+	if (claims != dev)
+		s31_prepared_lp_log(dev, b, "held");
 	if (s31_prepared_session_stop(&p->session))
 		goto fault;
 
 	if (!s31_prepared_session_disposable(&p->session, &p->journal, b->granted) ||
 	    !s31_prepared_check(&p->journal))
 		goto fault;
+	if (claims != dev)
+		s31_prepared_lp_log(dev, b, "restored");
 	dev_info(dev, "modem-prepared restored calls=0 sar-checks=%u\n", b->sar_checks);
 	return 0;
 
@@ -1756,6 +1817,7 @@ static void s31_owner_detach(struct platform_device *pdev)
 	if (!claims || s31_owner_bound != pdev)
 		return;
 	s31_owner_bound = NULL;
+	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(claims);
 	if (p && !s31_prepared_session_disposable(&p->session, &p->journal,
 						  p->backend.granted)) {
@@ -1763,16 +1825,63 @@ static void s31_owner_detach(struct platform_device *pdev)
 		s31_icg_bench_fault = true;
 	}
 	if (s31_icg_bench_fault) {
+		mutex_unlock(&s31_icg_bench_lock);
 		dev_err(claims, "prepared owner quarantined; resources pinned until reboot\n");
 		return;
 	}
 	/* Only the verified IDLE or pre-write refusal paths get here. */
 	dev_set_drvdata(claims, NULL);
+	mutex_unlock(&s31_icg_bench_lock);
 	devres_release_group(claims, claims);
 	root_device_unregister(claims);
 	s31_owner_dev = NULL;
 	unregister_pm_notifier(&s31_owner_pm_nb);
 }
+
+/*
+ * A fixed, read-only snapshot of a verified IDLE owner. No user-supplied
+ * addresses, no clock changes, no grant or RF-quiescence claim.
+ * The devres group removes the attribute before freeing the backend.
+ */
+static ssize_t runtime_audit_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct s31_prepared_bench *p;
+	struct s31_lp_sample sample;
+	ssize_t ret = -EAGAIN;
+
+	mutex_lock(&s31_icg_bench_lock);
+	p = dev_get_drvdata(dev);
+	if (system_state != SYSTEM_RUNNING || !p ||
+	    !s31_prepared_session_disposable(&p->session, &p->journal,
+					      p->backend.granted) ||
+	    !s31_prepared_check_hw(&p->journal) ||
+	    s31_prepared_lp_sample(&p->backend, &sample) ||
+	    !s31_prepared_check_hw(&p->journal))
+		goto out;
+
+	ret = sysfs_emit(buf,
+			 "idle_baseline=1 lp_pwr0=%08x lp_wakeup=%08x lp_ctrl=%08x lp_waiti=%u lp_stall_ready=%u lp_force_stall=%u lp_clk_force=%u devmem=%u\n",
+			 sample.pwr0, sample.wakeup, sample.cpu_ctrl,
+			 !!(sample.pwr0 & S31_LP_CPU_WAITI_RDY),
+			 !!(sample.pwr0 & S31_LP_CPU_STALL_RDY),
+			 !!(sample.pwr0 & S31_LP_CPU_FORCE_STALL),
+			 !!(sample.cpu_ctrl & S31_LP_CPU_CLK_FORCE),
+			 IS_ENABLED(CONFIG_DEVMEM));
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+static DEVICE_ATTR_ADMIN_RO(runtime_audit);
+
+static struct attribute *s31_owner_audit_attrs[] = {
+	&dev_attr_runtime_audit.attr,
+	NULL,
+};
+
+static const struct attribute_group s31_owner_audit_group = {
+	.attrs = s31_owner_audit_attrs,
+};
 
 static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 {
@@ -1817,6 +1926,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 	ret = esp32s31_wifi_irq_probe_inner(pdev, claims);
 	if (!ret && !dev_get_drvdata(claims))
 		ret = -EINVAL;
+	if (!ret)
+		ret = devm_device_add_group(claims, &s31_owner_audit_group);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);
