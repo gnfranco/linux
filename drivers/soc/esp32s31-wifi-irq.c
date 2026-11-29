@@ -30,6 +30,7 @@
 
 #define S31_RUNTIME_NEGATIVE_DT "esp,modem-runtime-negative-control"
 #define S31_HANDOFF_OBSERVE_DT "esp,modem-handoff-observe"
+#define S31_HANDOFF_INHIBIT_DT "esp,modem-handoff-inhibit"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -978,6 +979,7 @@ struct s31_prepared_bench {
 	struct s31_prepared_session session;
 	struct s31_runtime *runtime;
 	int last_start;
+	unsigned int handoff_stage;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1422,6 +1424,143 @@ static int s31_handoff_observe(struct s31_prepared_bench *p)
 	return 0;
 }
 
+/*
+ * Restricted no-vendor experiment on the qualified virgin boot image.
+ * LP_SYS has WT reset/clear fields and a W1C flag. Write only its documented
+ * RW fields, not a replay of the full sampled word.
+ */
+#define S31_LP_SYS_CTRL_BASE	0x1fffc7f8
+#define S31_LP_SYS_DISABLE	BIT(0)
+#define S31_LP_SYS_CTRL_RW	(BIT(0) | GENMASK(11, 2) | GENMASK(28, 21) | BIT(31))
+#define S31_LP_PWR_OFF		0x00000040
+
+static bool s31_handoff_control(struct s31_prepared_bench *p, u32 lp_ctrl, u32 pau_ctrl)
+{
+	struct s31_icg_bench *b = p->b;
+	struct s31_pau_sample control;
+	struct s31_lp_sample lp;
+
+	if (!b->lp_sys || !b->lp_pwr || !b->pau ||
+	    !s31_prepared_check_hw(&p->journal) ||
+	    s31_prepared_lp_sample(b, &lp) ||
+	    lp.pwr0 != 0x1ff00001 || lp.wakeup || lp.cpu_ctrl ||
+	    s31_pau_observe(p, &control) || control.ctrl != pau_ctrl ||
+	    control.active || control.modem || control.sleep ||
+	    control.state != 0x00802000)
+		return false;
+
+	/* No PAU aperture access while its interface clock is gated. */
+	return readl(b->lp_sys) == 0x20250923 &&
+	       readl(b->lp_sys + 0x8) == lp_ctrl &&
+	       readl(b->lp_sys + 0xc) == 0x4001 &&
+	       readl(b->lp_sys + 0x154) == 0x0006414a &&
+	       readl(b->lp_sys + 0x158) == 0x00019064 &&
+	       !readl(b->lp_sys + 0x15c) &&
+	       readl(b->lp_pwr + 0xa4) == 0x00250718 &&
+	       readl(b->lp_pwr) == 0x700 &&
+	       readl(b->lp_pwr + 0x4) == S31_LP_PWR_OFF &&
+	       !readl(b->lp_pwr + 0x8) && !readl(b->lp_pwr + 0xc) &&
+	       !readl(b->lp_pwr + 0x10) && !readl(b->lp_pwr + 0x14) &&
+	       !readl(b->lp_pwr + 0x18);
+}
+
+static bool s31_handoff_pau_virgin(struct s31_prepared_bench *p)
+{
+	static const u32 offsets[] = { 0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c };
+	struct s31_icg_bench *b = p->b;
+	u32 values[ARRAY_SIZE(offsets)];
+	unsigned int ctrl, i;
+
+	if (regmap_read(b->hp, S31_HP_REGDMA_CTRL, &ctrl) ||
+	    ctrl != S31_REGDMA_CLK_EN ||
+	    readl(b->pau + 0x3fc) != 0x02309150 ||
+	    s31_handoff_words(b->pau, offsets, values, ARRAY_SIZE(values)))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(values); i++)
+		if (values[i])
+			return false;
+	return true;
+}
+
+static bool s31_handoff_inhibited(struct s31_prepared_bench *p)
+{
+	const u32 lp = S31_LP_SYS_CTRL_BASE | S31_LP_SYS_DISABLE;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	return p->handoff_stage == 3 &&
+	       s31_handoff_control(p, lp, S31_REGDMA_RST_EN) &&
+	       s31_handoff_control(p, lp, S31_REGDMA_RST_EN);
+}
+
+static int s31_handoff_fault(struct s31_prepared_bench *p)
+{
+	s31_icg_bench_fault = true;
+	dev_err(p->dev, "modem-handoff inhibition uncertain stage=%u; claims pinned\n",
+		p->handoff_stage);
+	return -EIO;
+}
+
+static int s31_handoff_inhibit(struct s31_prepared_bench *p)
+{
+	const u32 lp = S31_LP_SYS_CTRL_BASE | S31_LP_SYS_DISABLE;
+	struct s31_icg_bench *b = p->b;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (system_state != SYSTEM_SCHEDULING || p->handoff_stage ||
+	    !s31_handoff_control(p, S31_LP_SYS_CTRL_BASE, S31_REGDMA_CLK_EN) ||
+	    !s31_handoff_pau_virgin(p) ||
+	    !s31_handoff_control(p, S31_LP_SYS_CTRL_BASE, S31_REGDMA_CLK_EN))
+		return -EAGAIN;
+
+	p->handoff_stage = 1;
+	writel(lp & S31_LP_SYS_CTRL_RW, b->lp_sys + 0x8);
+	if (!s31_handoff_control(p, lp, S31_REGDMA_CLK_EN) ||
+	    !s31_handoff_pau_virgin(p))
+		return s31_handoff_fault(p);
+
+	/* The pinned SDK gates the REGDMA clock, then asserts reset. */
+	p->handoff_stage = 2;
+	if (regmap_update_bits(b->hp, S31_HP_REGDMA_CTRL, S31_REGDMA_CLK_EN, 0) ||
+	    !s31_handoff_control(p, lp, 0))
+		return s31_handoff_fault(p);
+	p->handoff_stage = 3;
+	if (regmap_update_bits(b->hp, S31_HP_REGDMA_CTRL,
+			       S31_REGDMA_RST_EN, S31_REGDMA_RST_EN) ||
+	    !s31_handoff_inhibited(p))
+		return s31_handoff_fault(p);
+
+	dev_info(p->dev, "modem-handoff inhibited LP disable=1 PAU clock=0 reset=1; no grant\n");
+	s31_pau_log(p->dev, p, "inhibited");
+	return 0;
+}
+
+static int s31_handoff_restore(struct s31_prepared_bench *p)
+{
+	const u32 lp = S31_LP_SYS_CTRL_BASE | S31_LP_SYS_DISABLE;
+	struct s31_icg_bench *b = p->b;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!s31_handoff_inhibited(p))
+		return s31_handoff_fault(p);
+
+	/* SDK enable order: clock on before releasing reset. */
+	if (regmap_update_bits(b->hp, S31_HP_REGDMA_CTRL,
+			       S31_REGDMA_CLK_EN, S31_REGDMA_CLK_EN) ||
+	    !s31_handoff_control(p, lp, S31_REGDMA_CLK_EN | S31_REGDMA_RST_EN))
+		return s31_handoff_fault(p);
+	if (regmap_update_bits(b->hp, S31_HP_REGDMA_CTRL, S31_REGDMA_RST_EN, 0) ||
+	    !s31_handoff_control(p, lp, S31_REGDMA_CLK_EN) ||
+	    !s31_handoff_pau_virgin(p))
+		return s31_handoff_fault(p);
+	writel(S31_LP_SYS_CTRL_BASE & S31_LP_SYS_CTRL_RW, b->lp_sys + 0x8);
+	if (!s31_handoff_control(p, S31_LP_SYS_CTRL_BASE, S31_REGDMA_CLK_EN) ||
+	    !s31_handoff_pau_virgin(p))
+		return s31_handoff_fault(p);
+	p->handoff_stage = 0;
+	dev_info(p->dev, "modem-handoff inhibition restored exactly\n");
+	return 0;
+}
+
 /* No external reservation producer exists for this profile. */
 static int s31_runtime_no_grant(void *ctx)
 {
@@ -1532,8 +1671,12 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		if (ret)
 			return ret;
 	}
-	if (of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
-		return s31_runtime_negative_init(p);
+	if (of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT)) {
+		ret = s31_runtime_negative_init(p);
+		if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
+			ret = s31_handoff_inhibit(p);
+		return ret;
+	}
 
 	p->journal.check = s31_prepared_check;
 	p->journal.write = s31_prepared_write;
@@ -1850,6 +1993,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT) &&
+	    !of_property_present(dev->of_node, S31_HANDOFF_OBSERVE_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_HANDOFF_OBSERVE_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
 		return -EINVAL;
@@ -2269,6 +2416,8 @@ static void s31_owner_detach(struct platform_device *pdev)
 		s31_cal_fault(&p->session.lease);
 		s31_icg_bench_fault = true;
 	}
+	if (p && p->handoff_stage && !s31_icg_bench_fault)
+		s31_handoff_restore(p);
 	if (s31_icg_bench_fault) {
 		mutex_unlock(&s31_icg_bench_lock);
 		dev_err(claims, "prepared owner quarantined; resources pinned until reboot\n");
@@ -2425,6 +2574,32 @@ out:
 }
 static DEVICE_ATTR_ADMIN_RO(hold_status);
 
+/* Observe the live inhibit, not a permission to execute vendor code. */
+static ssize_t handoff_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct s31_prepared_bench *p;
+	ssize_t ret = -EAGAIN;
+
+	mutex_lock(&s31_icg_bench_lock);
+	p = dev_get_drvdata(dev);
+	if (system_state == SYSTEM_RUNNING && p && p->runtime &&
+	    !p->runtime->closed && s31_handoff_inhibited(p))
+		ret = sysfs_emit(buf,
+				 "lp_disable=1 lp_power_on=0 pau_clock=0 pau_reset=1 grant=0\n");
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+static DEVICE_ATTR_ADMIN_RO(handoff_status);
+
+static struct attribute *s31_handoff_attrs[] = {
+	&dev_attr_handoff_status.attr,
+	NULL,
+};
+
+static const struct attribute_group s31_handoff_group = {
+	.attrs = s31_handoff_attrs,
+};
+
 static struct attribute *s31_negative_attrs[] = {
 	&dev_attr_hold_once.attr,
 	&dev_attr_hold_status.attr,
@@ -2513,6 +2688,8 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 		ret = devm_device_add_group(claims, &s31_owner_pau_group);
 	if (!ret && of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
 		ret = devm_device_add_group(claims, &s31_negative_group);
+	if (!ret && of_property_present(dev->of_node, S31_HANDOFF_INHIBIT_DT))
+		ret = devm_device_add_group(claims, &s31_handoff_group);
 	devres_close_group(claims, claims);
 	if (ret)
 		s31_owner_detach(pdev);
