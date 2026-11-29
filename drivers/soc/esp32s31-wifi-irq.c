@@ -45,6 +45,7 @@
 #define S31_RUNTIME_WORKER_FE_DT "esp,modem-runtime-worker-fe-off"
 #define S31_RUNTIME_WORKER_FREQ_DT "esp,modem-runtime-worker-freq-reset"
 #define S31_RUNTIME_WORKER_XTAL_DT "esp,phy-xtal"
+#define S31_RUNTIME_PREFIX_DT "esp,phy-rf-prefix"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -114,6 +115,7 @@ struct s31_phy_worker {
 	struct pid *tgid;
 	u64 generation;
 	bool started, bb_read, bb_written, fe_read, ana_idle, xtal_read, xtal_written;
+	bool rf_read, rf_written;
 	u32 bb_value;
 };
 
@@ -1030,6 +1032,8 @@ struct s31_prepared_bench {
 	bool worker_write, worker_bb_checked, worker_fe_off;
 	unsigned int worker_fe_stage, worker_freq_stage;
 	bool worker_freq, worker_xtal, worker_xtal_checked;
+	bool worker_rf, worker_rf_attempted;
+	u32 worker_rf_saved;
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
@@ -1719,7 +1723,8 @@ static int s31_runtime_clock_quiet(void *ctx)
 
 	/* No vendor entry exists in this profile, including partial prefixes. */
 	return !l->last_call && !l->in_flight && !p->worker_fe_stage &&
-	       !p->worker_freq_stage && !p->worker_xtal_checked && p->b->granted &&
+	       !p->worker_freq_stage && !p->worker_xtal_checked &&
+	       !p->worker_rf_attempted && p->b->granted &&
 	       p->journal.attempted == p->journal.verified &&
 	       s31_runtime_clock_check(&p->journal);
 }
@@ -2009,6 +2014,36 @@ static int s31_worker_xtal_check(struct s31_prepared_bench *p)
 	return 0;
 }
 
+/* Only the vendor entry's bit2 prefix, with TX/RX still forced off.
+ * RF initialization itself is NOT granted by this profile.
+ */
+static int s31_worker_rf_check(struct s31_prepared_bench *p, u32 expected)
+{
+	if (!p->worker_xtal_checked || s31_worker_xtal_check(p) ||
+	    readl(p->b->fe + 0x800) != expected ||
+	    readl(p->b->fe + 0x800) != expected ||
+	    s31_runtime_verify(p->runtime))
+		return -EIO;
+	return 0;
+}
+
+static int s31_worker_rf_restore(struct s31_prepared_bench *p)
+{
+	u32 saved = p->worker_rf_saved;
+
+	if (!p->worker_rf_attempted)
+		return 0;
+	if (s31_worker_rf_check(p, saved | BIT(2)))
+		return -EIO;
+	writel(saved, p->b->fe + 0x800);
+	if (s31_worker_rf_check(p, saved))
+		return -EIO;
+	p->worker_rf_attempted = false;
+	dev_info(p->dev, "modem-worker rf-prefix generation=%llu word=%08x restore=1\n",
+		 p->runtime->session.lease.live.generation, saved);
+	return 0;
+}
+
 static void s31_runtime_expiry_work(struct work_struct *work)
 {
 	struct s31_prepared_bench *p = container_of(to_delayed_work(work),
@@ -2029,6 +2064,10 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 			    !schedule_delayed_work(&p->expiry,
 					msecs_to_jiffies(max_t(u64, 1, r->deadline_ms - now))))
 				s31_runtime_latch(p);
+			goto out;
+		}
+		if (s31_worker_rf_restore(p)) {
+			s31_runtime_latch(p);
 			goto out;
 		}
 		if (p->worker_xtal_checked) {
@@ -2511,6 +2550,14 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_PREFIX_DT) &&
+	    (!of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_WORKER_WRITE_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_WORKER_FE_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_WORKER_FREQ_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_WORKER_XTAL_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_WORKER_XTAL_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_WORKER_FREQ_DT))
 		return -EINVAL;
@@ -3206,7 +3253,7 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 	if (!capable(CAP_SYS_RAWIO) || task_tgid(current) != w->tgid)
 		return -EPERM;
 	if ((cmd == S31_PHY_WORKER_CLEAR_BB || cmd == S31_PHY_WORKER_FORCE_FE ||
-	     cmd == S31_PHY_WORKER_SET_XTAL) &&
+	     cmd == S31_PHY_WORKER_SET_XTAL || cmd == S31_PHY_WORKER_SET_RF) &&
 	    copy_from_user(&requested, (void __user *)arg, sizeof(requested)))
 		return -EFAULT;
 	mutex_lock(&s31_icg_bench_lock);
@@ -3417,6 +3464,57 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			 w->generation, cmd == S31_PHY_WORKER_SET_XTAL);
 		ret = 0;
 		break;
+	case S31_PHY_WORKER_READ_RF:
+	case S31_PHY_WORKER_SET_RF:
+		ret = -ENOTTY;
+		if (!p->worker_rf)
+			break;
+		ret = -ESTALE;
+		if (!w->started || r->session.lease.phase != S31_CAL_PREPARED ||
+		    r->session.lease.live.generation != w->generation ||
+		    s31_runtime_now_ms(p) >= r->deadline_ms)
+			break;
+		ret = -EINVAL;
+		if (!w->xtal_written || p->worker_freq_stage != 3)
+			break;
+		if (cmd == S31_PHY_WORKER_SET_RF &&
+		    (!w->rf_read || requested != (p->worker_rf_saved | BIT(2))))
+			break;
+		ret = -EALREADY;
+		if ((cmd == S31_PHY_WORKER_READ_RF && w->rf_read) ||
+		    (cmd == S31_PHY_WORKER_SET_RF && w->rf_written))
+			break;
+		ret = -EIO;
+		if (s31_worker_xtal_check(p))
+			goto fault;
+		if (cmd == S31_PHY_WORKER_READ_RF) {
+			value = readl(p->b->fe + 0x800);
+			if (value == U32_MAX || (value & BIT(2)) ||
+			    s31_worker_rf_check(p, value))
+				goto fault;
+			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
+				ret = -ESTALE;
+				break;
+			}
+			p->worker_rf_saved = value;
+			w->rf_read = true;
+		} else {
+			if (s31_worker_rf_check(p, p->worker_rf_saved))
+				goto fault;
+			if (s31_runtime_now_ms(p) >= r->deadline_ms) {
+				ret = -ESTALE;
+				break;
+			}
+			p->worker_rf_attempted = true;
+			writel(requested, p->b->fe + 0x800);
+			if (s31_worker_rf_check(p, requested))
+				goto fault;
+			w->rf_written = true;
+			dev_info(p->dev, "modem-worker rf-prefix generation=%llu word=%08x restore=0\n",
+				 w->generation, requested);
+		}
+		ret = 0;
+		break;
 	default:
 		ret = -ENOTTY;
 	}
@@ -3426,7 +3524,7 @@ fault:
 out:
 	mutex_unlock(&s31_icg_bench_lock);
 	if (!ret && (cmd == S31_PHY_WORKER_READ_BB || cmd == S31_PHY_WORKER_READ_FE ||
-		     cmd == S31_PHY_WORKER_READ_XTAL) &&
+		     cmd == S31_PHY_WORKER_READ_XTAL || cmd == S31_PHY_WORKER_READ_RF) &&
 	    copy_to_user((void __user *)arg, &value, sizeof(value)))
 		ret = -EFAULT;
 	return ret;
@@ -3458,10 +3556,11 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	if (ret)
 		return ret;
 	mutex_lock(&s31_icg_bench_lock);
-	p->worker_write = of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
-	p->worker_fe_off = of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
-	p->worker_freq = of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
-	p->worker_xtal = of_property_present(np, S31_RUNTIME_WORKER_XTAL_DT);
+	p->worker_rf = of_property_present(np, S31_RUNTIME_PREFIX_DT);
+	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
+	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
+	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
+	p->worker_xtal = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_XTAL_DT);
 	s31_worker_backend = p;
 	mutex_unlock(&s31_icg_bench_lock);
 	s31_worker_registered = true;
