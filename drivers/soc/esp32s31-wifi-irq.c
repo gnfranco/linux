@@ -68,6 +68,7 @@ struct s31_icg_bench {
 	bool granted;
 	u32 active_code, sys_bits;
 	unsigned int sar_checks;
+	bool xtal_snapshot;
 	struct regmap *lp_aon;
 	void __iomem *lp_peri, *adc, *ana;
 	u32 sar_clk, sar_date, sar_words[10];
@@ -87,6 +88,32 @@ static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
 #define S31_ADC_DATE_ID		0x02508220
 #define S31_ADC_SAR_FORCE	GENMASK(27, 26)
 #define S31_ADC_CONTINUOUS	BIT(25)
+
+/* The read-only LP clock indication is the source used by the SDK. */
+#define S31_LP_HP_CLK_CTRL	0x48
+#define S31_LP_XTAL_MHZ		GENMASK(6, 0)
+
+static int s31_xtal_read(struct device *dev, struct s31_icg_bench *b,
+			 const char *phase, bool log)
+{
+	unsigned int first, second;
+	int ret;
+
+	if (!b->xtal_snapshot)
+		return 0;
+	ret = regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &first);
+	if (ret)
+		return ret;
+	ret = regmap_read(b->lp_aon, S31_LP_HP_CLK_CTRL, &second);
+	if (ret)
+		return ret;
+	if (first != second || (first & S31_LP_XTAL_MHZ) != 40)
+		return -EAGAIN;
+	if (log)
+		dev_info(dev, "modem-xtal %s hp_clk=%08x mhz=%u\n",
+			 phase, first, (unsigned int)(first & S31_LP_XTAL_MHZ));
+	return 0;
+}
 
 static int s31_sar_read(struct device *dev, struct s31_icg_bench *b,
 			const char *phase, bool save)
@@ -134,6 +161,10 @@ static int s31_sar_read(struct device *dev, struct s31_icg_bench *b,
 		dev_info(dev, "modem-sar %s thres=%08x int=%08x raw=%08x dma=%08x ref=%08x data=%08x/%08x\n",
 		 phase, values[3], values[4], values[5], values[6],
 		 values[7], values[8], values[9]);
+
+	ret = s31_xtal_read(dev, b, phase, save || !strcmp(phase, "restored"));
+	if (ret)
+		return ret;
 
 	if (save) {
 		b->sar_clk = clk;
@@ -205,6 +236,7 @@ static int s31_sar_prepare(struct platform_device *pdev, struct s31_icg_bench *b
 	    (clk & (S31_LP_ADC_CLK_EN | S31_LP_ADC_RST)) != S31_LP_ADC_CLK_EN)
 		return -EAGAIN;
 
+	b->xtal_snapshot = of_property_present(dev->of_node, "esp,modem-xtal-snapshot");
 	b->adc = esp32s31_wifi_map_snapshot(pdev, "adc", 0x20815000, 0x400);
 	if (IS_ERR(b->adc))
 		return PTR_ERR(b->adc);
@@ -1151,6 +1183,10 @@ static int esp32s31_wifi_clock_snapshot(struct platform_device *pdev,
 	struct regmap *map;
 	unsigned int ctrl, conf;
 	int ret;
+
+	if (of_property_present(dev->of_node, "esp,modem-xtal-snapshot") &&
+	    !of_property_present(dev->of_node, "esp,modem-sar-snapshot"))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, "esp,modem-ana-read-bench") &&
 	    !of_property_present(dev->of_node, "esp,modem-cal-clock-bench"))
