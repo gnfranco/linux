@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include "esp32s31-wifi-clock-lease.h"
 
@@ -1258,6 +1259,139 @@ static irqreturn_t esp32s31_wifi_irq(int irq, void *data)
 	return IRQ_NONE;
 }
 
+/*
+ * Boot-only ROM identity and pointer observation. Keep both mappings
+ * read-only and non-executable; no address is exposed to userspace.
+ * Recover from ordinary CPU load faults via the exception table.
+ */
+struct s31_rom_sample {
+	u32 offset;
+	u32 value;
+};
+
+static int s31_rom_read_samples(struct platform_device *pdev, const char *name,
+				resource_size_t base, resource_size_t size,
+				struct s31_rom_sample *sample, size_t count)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	void __iomem *map;
+	u32 value;
+	int ret = 0;
+	size_t i;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res || res->start != base || resource_size(res) != size)
+		return -EINVAL;
+	if (!request_mem_region(base, size, dev_name(dev)))
+		return -EBUSY;
+
+	map = ioremap_prot(base, size, PAGE_KERNEL_READ);
+	if (!map) {
+		ret = -ENOMEM;
+		goto release;
+	}
+
+	for (i = 0; i < count; i++) {
+		if (sample[i].offset & 3 || sample[i].offset > size - sizeof(u32)) {
+			ret = -EINVAL;
+			goto unmap;
+		}
+		ret = copy_from_kernel_nofault(&sample[i].value,
+				(__force const void *)(map + sample[i].offset), sizeof(u32));
+		if (ret)
+			goto unmap;
+	}
+	for (i = 0; i < count; i++) {
+		ret = copy_from_kernel_nofault(&value,
+				(__force const void *)(map + sample[i].offset), sizeof(u32));
+		if (ret)
+			goto unmap;
+		if (value != sample[i].value) {
+			ret = -EAGAIN;
+			goto unmap;
+		}
+	}
+
+unmap:
+	iounmap(map);
+release:
+	release_mem_region(base, size);
+	return ret;
+}
+
+static int s31_rom_snapshot(struct platform_device *pdev, const int *irqs)
+{
+	struct device *dev = &pdev->dev;
+	struct s31_rom_sample rom[] = {
+		{ .offset = 0x10 },	/* ROM chip ID */
+		{ .offset = 0x14 },	/* ROM ECO */
+		{ .offset = 0x40 },	/* ets_get_cpu_frequency */
+		{ .offset = 0x584 },	/* abs */
+		{ .offset = 0x11f8 },	/* phy_param_addr */
+		{ .offset = 0x11fc },	/* phy_get_romfuncs */
+	};
+	struct s31_rom_sample state[] = {
+		{ .offset = 0xc3c },	/* rom_phyFuns */
+		{ .offset = 0xc40 },	/* phy_param_rom */
+	};
+	bool masked;
+	int ret, i;
+
+	if (!of_property_present(dev->of_node, "esp,modem-rom-snapshot"))
+		return 0;
+	if (system_state != SYSTEM_SCHEDULING ||
+	    !of_property_present(dev->of_node, "esp,modem-xtal-snapshot"))
+		return -EINVAL;
+
+	mutex_lock(&s31_icg_bench_lock);
+	if (s31_icg_bench_fault) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < 2; i++) {
+		ret = irq_get_irqchip_state(irqs[i], IRQCHIP_STATE_MASKED, &masked);
+		if (ret || !masked) {
+			ret = ret ?: -EIO;
+			goto out;
+		}
+	}
+
+	ret = s31_rom_read_samples(pdev, "rom-entry", 0x2f800000, 0x2000,
+				   rom, ARRAY_SIZE(rom));
+	if (ret)
+		goto out;
+	dev_info(dev, "modem-rom identity chip=%08x eco=%08x\n",
+		 rom[0].value, rom[1].value);
+	dev_info(dev, "modem-rom entry ticks=%08x abs=%08x param=%08x funcs=%08x\n",
+		 rom[2].value, rom[3].value, rom[4].value, rom[5].value);
+	for (i = 2; i < ARRAY_SIZE(rom); i++) {
+		if (!rom[i].value || rom[i].value == U32_MAX) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+
+	ret = s31_rom_read_samples(pdev, "rom-state", 0x2f07f000, 0x1000,
+				   state, ARRAY_SIZE(state));
+	if (ret)
+		goto out;
+	dev_info(dev, "modem-rom state funcs=%08x param=%08x\n",
+		 state[0].value, state[1].value);
+
+	for (i = 0; i < 2; i++) {
+		ret = irq_get_irqchip_state(irqs[i], IRQCHIP_STATE_MASKED, &masked);
+		if (ret || !masked) {
+			ret = ret ?: -EIO;
+			goto out;
+		}
+	}
+	dev_info(dev, "modem-rom snapshot complete; no execution\n");
+out:
+	mutex_unlock(&s31_icg_bench_lock);
+	return ret;
+}
+
 static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1338,6 +1472,10 @@ static int esp32s31_wifi_irq_probe(struct platform_device *pdev)
 	ret = esp32s31_wifi_clock_snapshot(pdev, irqs);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot read modem clock snapshot\n");
+
+	ret = s31_rom_snapshot(pdev, irqs);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot read ROM snapshot\n");
 
 	return 0;
 }
