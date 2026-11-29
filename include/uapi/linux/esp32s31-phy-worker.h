@@ -14,4 +14,8 @@
 
 #define S31_PHY_WORKER_FORCE_FE	_IOW(0xb7, 4, __u32)
 
+#define S31_PHY_WORKER_FREQ_RESET	_IO(0xb7, 5)
+#define S31_PHY_WORKER_FREQ_DISABLE	_IO(0xb7, 6)
+#define S31_PHY_WORKER_ANA_IDLE	_IO(0xb7, 7)
+
 #endif
