@@ -29,6 +29,7 @@
 #include "esp32s31-wifi-runtime.h"
 
 #define S31_RUNTIME_NEGATIVE_DT "esp,modem-runtime-negative-control"
+#define S31_HANDOFF_OBSERVE_DT "esp,modem-handoff-observe"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
 #define S31_HP_CLKRST_BASE	0x20587000
@@ -87,6 +88,7 @@ struct s31_icg_bench {
 	bool xtal_snapshot, pau_snapshot;
 	struct regmap *lp_aon;
 	void __iomem *lp_peri, *adc, *ana;
+	void __iomem *lp_sys, *pau, *lp_pwr;
 	u32 sar_clk, sar_date, sar_words[10];
 };
 
@@ -1340,6 +1342,86 @@ static void s31_pau_log(struct device *dev, struct s31_prepared_bench *p,
 		 phase, v.ctrl, v.active, v.modem, v.sleep, v.state);
 }
 
+/*
+ * New aperture qualification only. Do not follow link addresses or write
+ * any control word. An endpoint read may still fail on early silicon;
+ * this profile is opt-in and recoverable by the external flash bench.
+ */
+static int s31_handoff_words(void __iomem *base, const u32 *offsets,
+			     u32 *values, unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		values[i] = readl(base + offsets[i]);
+		if (values[i] == U32_MAX)
+			return -EAGAIN;
+	}
+	for (i = 0; i < count; i++)
+		if (values[i] != readl(base + offsets[i]))
+			return -EAGAIN;
+	return 0;
+}
+
+static int s31_handoff_observe(struct s31_prepared_bench *p)
+{
+	static const u32 sys_offsets[] = { 0x0, 0x8, 0xc, 0x154, 0x158, 0x15c };
+	static const u32 pau_offsets[] = { 0x3fc, 0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c };
+	static const u32 pwr_offsets[] = { 0xa4, 0, 4, 8, 0xc, 0x10, 0x14, 0x18 };
+	struct s31_icg_bench *b = p->b;
+	struct s31_pau_sample control;
+	struct s31_lp_sample lp;
+	u32 sys[ARRAY_SIZE(sys_offsets)], pau[ARRAY_SIZE(pau_offsets)];
+	u32 pwr[ARRAY_SIZE(pwr_offsets)], date;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!b->lp_sys || !b->pau || !b->lp_pwr ||
+	    system_state != SYSTEM_SCHEDULING ||
+	    !s31_prepared_check_hw(&p->journal) ||
+	    s31_prepared_lp_sample(b, &lp) || lp.wakeup ||
+	    s31_pau_observe(p, &control) || control.ctrl != S31_REGDMA_CLK_EN ||
+	    s31_pau_transition_enabled(&control))
+		return -EAGAIN;
+
+	dev_info(p->dev, "modem-handoff probing LP_SYS\n");
+	date = readl(b->lp_sys + 0);
+	dev_info(p->dev, "modem-handoff LP_SYS date-probe=%08x\n", date);
+	if (date != 0x20250923 ||
+	    s31_handoff_words(b->lp_sys, sys_offsets, sys, ARRAY_SIZE(sys)) ||
+	    sys[0] != 0x20250923)
+		return -EAGAIN;
+	dev_info(p->dev, "modem-handoff lp_sys date=%08x ctrl=%08x clk=%08x cfg0=%08x cfg1=%08x head=%08x\n",
+		 sys[0], sys[1], sys[2], sys[3], sys[4], sys[5]);
+
+	dev_info(p->dev, "modem-handoff probing PAU\n");
+	date = readl(b->pau + 0x3fc);
+	dev_info(p->dev, "modem-handoff PAU date-probe=%08x\n", date);
+	if ((date & GENMASK(27, 0)) != 0x02309150 ||
+	    s31_handoff_words(b->pau, pau_offsets, pau, ARRAY_SIZE(pau)) ||
+	    (pau[0] & GENMASK(27, 0)) != 0x02309150)
+		return -EAGAIN;
+	dev_info(p->dev, "modem-handoff pau date=%08x conf=%08x clk=%08x etm=%08x link=%08x peri=%08x mem=%08x ena=%08x raw=%08x\n",
+		 pau[0], pau[1], pau[2], pau[3], pau[4], pau[5], pau[6], pau[7], pau[8]);
+
+	dev_info(p->dev, "modem-handoff probing LP_PWR\n");
+	date = readl(b->lp_pwr + 0xa4);
+	dev_info(p->dev, "modem-handoff LP_PWR date-probe=%08x\n", date);
+	if ((date & GENMASK(30, 0)) != 0x00250718 ||
+	    s31_handoff_words(b->lp_pwr, pwr_offsets, pwr, ARRAY_SIZE(pwr)) ||
+	    (pwr[0] & GENMASK(30, 0)) != 0x00250718)
+		return -EAGAIN;
+	dev_info(p->dev, "modem-handoff lp_pwr date=%08x cfg=%08x sts=%08x ctrl=%08x wake=%08x reject=%08x wake_cause=%08x reject_cause=%08x\n",
+		 pwr[0], pwr[1], pwr[2], pwr[3], pwr[4], pwr[5], pwr[6], pwr[7]);
+
+	if (!s31_prepared_check_hw(&p->journal) ||
+	    s31_pau_observe(p, &control) || control.ctrl != S31_REGDMA_CLK_EN ||
+	    s31_pau_transition_enabled(&control) ||
+	    s31_prepared_lp_sample(b, &lp) || lp.wakeup)
+		return -EAGAIN;
+	dev_info(p->dev, "modem-handoff observed; external grant absent\n");
+	return 0;
+}
+
 /* No external reservation producer exists for this profile. */
 static int s31_runtime_no_grant(void *ctx)
 {
@@ -1445,6 +1527,11 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 
 	s31_ana_clock_log(dev, p, "baseline");
 	s31_pau_log(dev, p, "baseline");
+	if (of_property_present(dev->of_node, S31_HANDOFF_OBSERVE_DT)) {
+		ret = s31_handoff_observe(p);
+		if (ret)
+			return ret;
+	}
 	if (of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
 		return s31_runtime_negative_init(p);
 
@@ -1602,6 +1689,27 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 		}
 	}
 
+	if (of_property_present(dev->of_node, S31_HANDOFF_OBSERVE_DT)) {
+		b.lp_sys = esp32s31_wifi_map_snapshot(pdev, claims, "lp-system",
+						      0x20700000, 0x160);
+		if (IS_ERR(b.lp_sys)) {
+			ret = PTR_ERR(b.lp_sys);
+			goto out;
+		}
+		b.pau = esp32s31_wifi_map_snapshot(pdev, claims, "pau",
+						   0x20341000, 0x400);
+		if (IS_ERR(b.pau)) {
+			ret = PTR_ERR(b.pau);
+			goto out;
+		}
+		b.lp_pwr = esp32s31_wifi_map_snapshot(pdev, claims, "lp-power",
+						      0x20804000, 0xa8);
+		if (IS_ERR(b.lp_pwr)) {
+			ret = PTR_ERR(b.lp_pwr);
+			goto out;
+		}
+	}
+
 	/* The prepared dwell needs no transaction on the shared analog master. */
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
 		ret = s31_prepared_run(dev, claims, &b, syscon, lpcon);
@@ -1742,6 +1850,10 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_HANDOFF_OBSERVE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_NEGATIVE_DT) &&
 	    (claims == dev || !IS_ENABLED(CONFIG_RISCV_EXPERIMENTAL_F_ONLY) ||
 	     !IS_ENABLED(CONFIG_SMP) || !IS_ENABLED(CONFIG_MMU) ||
