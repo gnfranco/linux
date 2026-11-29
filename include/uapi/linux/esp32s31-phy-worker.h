@@ -32,4 +32,6 @@
 
 #define S31_PHY_WORKER_BIAS_READ	_IO(0xb7, 15)
 
+#define S31_PHY_WORKER_BIAS_TEST	_IO(0xb7, 16)
+
 #endif
