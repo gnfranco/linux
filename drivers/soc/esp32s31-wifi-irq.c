@@ -60,6 +60,7 @@
 #define S31_RUNTIME_BIAS_VENDOR_DT "esp,phy-bias-vnd"
 #define S31_RUNTIME_RF_PWR_DT "esp,phy-rf-pwr"
 #define S31_RUNTIME_RF_OBSERVE_DT "esp,phy-rf-observe"
+#define S31_RUNTIME_PBUS_READ_DT "esp,phy-pbus-read"
 #define S31_RUNTIME_BIAS_CTRL_DT "esp,phy-bias-ctl1"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
@@ -1057,6 +1058,7 @@ struct s31_prepared_bench {
 	bool worker_bias_read, worker_bias_test, worker_bias_bit1, worker_bias_ctrl;
 	bool worker_bias_vendor, worker_bias_bit1_attempted;
 	bool worker_rf_pwr, worker_rf_observe, worker_rf_status_active;
+	bool worker_pbus_read;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
 	u32 worker_clock_saved[5];
@@ -2528,17 +2530,23 @@ fail:
 }
 
 /*
- * The FE resource is exactly 0x894 bytes. Its last word is PBUS status.
- * Command readback describes the latch, not the addressed PBUS registers.
+ * The base FE resource ends at PBUS status (0x890). The opt-in
+ * readback profile extends it through the last readback word (0x8a4).
+ * Readback fields do not establish independent override ownership.
  */
 static int s31_worker_rf_observe(struct s31_prepared_bench *p, const u32 *expected,
 				 const u32 *clocks, ktime_t deadline)
 {
 	static const u32 fe_offsets[] = { 0x884, 0x890, 0x448 };
 	static const u32 ana_offsets[] = { 0x24, 0x28, 0x2c, 0x18 };
+	static const u32 pbus_offsets[] = {
+		0x854, 0x858, 0x85c, 0x860, 0x864, 0x868, 0x88c,
+		0x894, 0x898, 0x89c, 0x8a0, 0x8a4,
+	};
 	ktime_t start = ktime_get();
 	ktime_t phase = ktime_add_us(start, S31_RF_OBSERVE_MS * 1000);
 	u32 fe[ARRAY_SIZE(fe_offsets)], ana[ARRAY_SIZE(ana_offsets)];
+	u32 pbus[ARRAY_SIZE(pbus_offsets)];
 	const char *fault;
 	unsigned int i;
 	bool stable = true;
@@ -2555,12 +2563,20 @@ static int s31_worker_rf_observe(struct s31_prepared_bench *p, const u32 *expect
 		fe[i] = readl(p->b->fe + fe_offsets[i]);
 	for (i = 0; i < ARRAY_SIZE(ana); i++)
 		ana[i] = readl(p->b->ana + ana_offsets[i]);
+	if (p->worker_pbus_read)
+		for (i = 0; i < ARRAY_SIZE(pbus); i++)
+			pbus[i] = readl(p->b->fe + pbus_offsets[i]);
 	for (i = 0; i < ARRAY_SIZE(fe); i++)
 		if (fe[i] != readl(p->b->fe + fe_offsets[i]) || fe[i] == U32_MAX)
 			stable = false;
 	for (i = 0; i < ARRAY_SIZE(ana); i++)
 		if (ana[i] != readl(p->b->ana + ana_offsets[i]) || ana[i] == U32_MAX)
 			stable = false;
+	if (p->worker_pbus_read)
+		for (i = 0; i < ARRAY_SIZE(pbus); i++)
+			if (pbus[i] != readl(p->b->fe + pbus_offsets[i]) ||
+			    pbus[i] == U32_MAX)
+				stable = false;
 
 	fault = s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false);
 	if (fault)
@@ -2581,6 +2597,11 @@ static int s31_worker_rf_observe(struct s31_prepared_bench *p, const u32 *expect
 		 p->runtime->session.lease.live.generation, fault ?: "idle",
 		 fe[0], fe[1], fe[2], ana[0], ana[1], ana[2], ana[3],
 		 ktime_us_delta(ktime_get(), start));
+	if (p->worker_pbus_read && !fault)
+		dev_info(p->dev, "modem-worker pbus-read generation=%llu mode=%08x config=%08x/%08x/%08x/%08x/%08x/%08x fields=%08x/%08x/%08x/%08x/%08x\n",
+			 p->runtime->session.lease.live.generation, pbus[6],
+			 pbus[0], pbus[1], pbus[2], pbus[3], pbus[4], pbus[5],
+			 pbus[7], pbus[8], pbus[9], pbus[10], pbus[11]);
 	return fault ? -ENODATA : 0;
 
 phase_expired:
@@ -3478,8 +3499,11 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 	}
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_FE_DT)) {
+		resource_size_t size = of_property_present(dev->of_node, S31_RUNTIME_PBUS_READ_DT) ?
+				       0x8a8 : 0x894;
+
 		b.fe = esp32s31_wifi_map_snapshot(pdev, claims, "modem-fe-observe",
-						  0x20100000, 0x894);
+						  0x20100000, size);
 		if (IS_ERR(b.fe)) {
 			ret = PTR_ERR(b.fe);
 			goto out;
@@ -3640,6 +3664,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
+
+	if (of_property_present(dev->of_node, S31_RUNTIME_PBUS_READ_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_RF_OBSERVE_DT))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_RF_OBSERVE_DT) &&
 	    (!rf_pwr || !of_property_present(dev->of_node, S31_RUNTIME_FE_DT)))
@@ -4982,6 +5010,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_bias_ctrl = bias_ctrl;
 	p->worker_rf_pwr = rf_pwr;
 	p->worker_rf_observe = of_property_present(np, S31_RUNTIME_RF_OBSERVE_DT);
+	p->worker_pbus_read = of_property_present(np, S31_RUNTIME_PBUS_READ_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
