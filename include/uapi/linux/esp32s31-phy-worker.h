@@ -39,5 +39,7 @@
 #define S31_PHY_WORKER_BIAS_CTRL	_IO(0xb7, 18)
 
 #define S31_PHY_WORKER_BIAS_VENDOR	_IO(0xb7, 19)
+/* Positive BIAS_VENDOR result only under esp,phy-rf-pwr. */
+#define S31_PHY_WORKER_RF_PWR_READY	1
 
 #endif
