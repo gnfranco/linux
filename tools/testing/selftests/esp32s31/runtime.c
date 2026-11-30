@@ -168,7 +168,7 @@ static void init(struct fixture *f)
 
 static int cycle(struct fixture *f)
 {
-	int ret = s31_runtime_start(&f->r);
+	int ret = s31_runtime_start(&f->r, S31_RUNTIME_DWELL_MS);
 
 	if (ret)
 		return ret;
@@ -180,7 +180,7 @@ static void pinned(struct fixture *f)
 	unsigned int writes = f->writes, checks = f->grant_checks;
 
 	CHECK(f->r.session.lease.phase == S31_CAL_QUARANTINED);
-	CHECK(s31_runtime_start(&f->r) == -EIO);
+	CHECK(s31_runtime_start(&f->r, S31_RUNTIME_DWELL_MS) == -EIO);
 	CHECK(s31_runtime_verify(&f->r) == -EIO);
 	CHECK(s31_runtime_expire(&f->r, f->generation, f->due) == -EIO);
 	CHECK(s31_runtime_detach(&f->r) == -EIO);
@@ -190,7 +190,7 @@ static void pinned(struct fixture *f)
 /* Only this short-lived request frame goes away on requester exit. */
 static void request_hold(struct s31_runtime *owner)
 {
-	CHECK(!s31_runtime_start(owner));
+	CHECK(!s31_runtime_start(owner, S31_RUNTIME_DWELL_MS));
 	CHECK(owner->session.handle.owner == &owner->session);
 }
 
@@ -202,7 +202,7 @@ static void lifecycle(void)
 	init(&f);
 	request_hold(&f.r);
 	CHECK(f.due == 1150 && f.arms == 1 && f.writes == 18);
-	CHECK(s31_runtime_start(&f.r) == -EBUSY);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EBUSY);
 	CHECK(!s31_runtime_verify(&f.r));
 	CHECK(!s31_runtime_verify(&f.r));
 	CHECK(s31_runtime_expire(&f.r, f.generation, f.due - 1) == -EAGAIN);
@@ -215,13 +215,13 @@ static void lifecycle(void)
 	CHECK(s31_runtime_expire(&f.r, old, f.due + 76) == -ESTALE);
 	f.moves = 0;
 	f.now = 2000;
-	CHECK(!s31_runtime_start(&f.r));
+	CHECK(!s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS));
 	CHECK(old != f.generation);
 	CHECK(s31_runtime_expire(&f.r, old, f.due) == -ESTALE);
 	CHECK(f.writes == 53 && f.r.session.lease.phase == S31_CAL_PREPARED);
 	CHECK(!s31_runtime_expire(&f.r, f.generation, f.due));
 	CHECK(!s31_runtime_detach(&f.r));
-	CHECK(s31_runtime_start(&f.r) == -ENODEV);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -ENODEV);
 	CHECK(s31_runtime_expire(&f.r, f.generation, f.due) == -ESTALE);
 	CHECK(f.writes == 70 && f.pulses == 2);
 }
@@ -235,13 +235,13 @@ static void grant_boundaries(void)
 	for (i = 0; i < ARRAY_SIZE(absent); i++) {
 		init(&f);
 		f.reservation = absent[i];
-		CHECK(s31_runtime_start(&f.r) == -EAGAIN);
+		CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EAGAIN);
 		CHECK(!f.writes && !f.moves && !f.arms && !f.pulses);
 		CHECK(!s31_runtime_detach(&f.r));
 	}
 	init(&f);
 	f.r.ops.grant = NULL;
-	CHECK(s31_runtime_start(&f.r) == -EINVAL);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EINVAL);
 	CHECK(!f.moves && !f.writes && !f.arms);
 	init(&trace);
 	CHECK(!cycle(&trace));
@@ -331,13 +331,13 @@ static void release_faults(void)
 	pinned(&f);
 
 	init(&f);
-	CHECK(!s31_runtime_start(&f.r));
+	CHECK(!s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS));
 	f.reservation = 0;
 	CHECK(s31_runtime_verify(&f.r) == -EIO);
 	pinned(&f);
 
 	init(&f);
-	CHECK(!s31_runtime_start(&f.r));
+	CHECK(!s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS));
 	CHECK(s31_runtime_detach(&f.r) == -EIO);
 	CHECK(f.writes == 18 && f.local);
 	pinned(&f);
@@ -357,12 +357,12 @@ static void release_faults(void)
 
 	init(&f);
 	f.arm_error = -EIO;
-	CHECK(s31_runtime_start(&f.r) == -EIO);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EIO);
 	pinned(&f);
 
 	init(&f);
 	f.lose_arm = true;
-	CHECK(s31_runtime_start(&f.r) == -EIO);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EIO);
 	CHECK(f.arms == 1 && f.writes == 18);
 	pinned(&f);
 
@@ -381,20 +381,47 @@ static void release_faults(void)
 
 	init(&f);
 	f.now = ~(__u64)0 - 999;
-	CHECK(s31_runtime_start(&f.r) == -EIO);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EIO);
 	CHECK(!f.arms);
 	pinned(&f);
 
 	init(&f);
 	f.actual[S31_PREP_CLK1] = 1;
-	CHECK(s31_runtime_start(&f.r) == -EAGAIN);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_DWELL_MS) == -EAGAIN);
 	CHECK(!f.moves && !f.writes && !f.arms);
 	CHECK(s31_runtime_detach(&f.r) == -EIO);
 	pinned(&f);
 }
 
+static void pbus_dwell(void)
+{
+	struct fixture f;
+
+	init(&f);
+	CHECK(s31_runtime_start(&f.r, 0) == -EINVAL);
+	CHECK(s31_runtime_start(&f.r, 1499) == -EINVAL);
+	CHECK(s31_runtime_start(&f.r, 1501) == -EINVAL);
+	CHECK(!f.writes && !f.moves && !f.arms);
+	CHECK(!s31_runtime_start(&f.r, S31_RUNTIME_PBUS_DWELL_MS));
+	CHECK(f.due == 1650 && f.arms == 1 && f.writes == 18);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_PBUS_DWELL_MS) == -EBUSY);
+	CHECK(s31_runtime_expire(&f.r, f.generation, f.due - 1) == -EAGAIN);
+	CHECK(f.writes == 18 && f.arms == 1 && f.r.deadline_ms == f.due);
+	CHECK(!s31_runtime_expire(&f.r, f.generation, f.due));
+	CHECK(f.writes == 35 && !memcmp(f.actual, baseline, sizeof(baseline)));
+	CHECK(!s31_runtime_detach(&f.r));
+
+	init(&f);
+	f.now = ~(__u64)0 - 1499;
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_PBUS_DWELL_MS) == -EIO);
+	CHECK(!f.arms);
+	pinned(&f);
+	puts("PASS: fixed PBUS dwell, rejection, expiry and overflow");
+}
+
 int main(void)
 {
+	pbus_dwell();
 	lifecycle();
 	grant_boundaries();
 	journal_faults();

@@ -5,6 +5,7 @@
 #include "esp32s31-wifi-prepared.h"
 
 #define S31_RUNTIME_DWELL_MS 1000U
+#define S31_RUNTIME_PBUS_DWELL_MS 1500U
 
 /*
  * Offline PREPARED orchestration. The independent owner zero-initializes
@@ -113,7 +114,7 @@ static inline bool s31_runtime_restored(struct s31_runtime *r)
 	       s31_runtime_granted(r);
 }
 
-static inline int s31_runtime_start(struct s31_runtime *r)
+static inline int s31_runtime_start(struct s31_runtime *r, unsigned int dwell_ms)
 {
 	const struct s31_cal_ops wrapped = {
 		.ctx = r, .take = s31_runtime_take, .drop = s31_runtime_drop,
@@ -123,6 +124,8 @@ static inline int s31_runtime_start(struct s31_runtime *r)
 	struct s31_cal_lease *l = &r->session.lease;
 	int ret;
 
+	if (dwell_ms != S31_RUNTIME_DWELL_MS && dwell_ms != S31_RUNTIME_PBUS_DWELL_MS)
+		return -EINVAL;
 	if (l->phase == S31_CAL_QUARANTINED)
 		return -EIO;
 	if (r->closed)
@@ -144,9 +147,9 @@ static inline int s31_runtime_start(struct s31_runtime *r)
 		return ret;
 	}
 	r->started_ms = r->ops.now_ms(op->ctx);
-	if (r->started_ms > ~(__u64)0 - S31_RUNTIME_DWELL_MS)
+	if (r->started_ms > ~(__u64)0 - dwell_ms)
 		return s31_cal_fault(l);
-	r->deadline_ms = r->started_ms + S31_RUNTIME_DWELL_MS;
+	r->deadline_ms = r->started_ms + dwell_ms;
 	r->serviced_ms = 0;
 	r->last_observed_ms = r->started_ms;
 	if (r->ops.arm(op->ctx, l->live.generation, r->deadline_ms) ||

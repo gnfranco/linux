@@ -61,6 +61,7 @@
 #define S31_RUNTIME_RF_PWR_DT "esp,phy-rf-pwr"
 #define S31_RUNTIME_RF_OBSERVE_DT "esp,phy-rf-observe"
 #define S31_RUNTIME_PBUS_READ_DT "esp,phy-pbus-read"
+#define S31_RUNTIME_PBUS_INVERSE_DT "esp,phy-pbus-inverse"
 #define S31_RUNTIME_BIAS_CTRL_DT "esp,phy-bias-ctl1"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
@@ -1058,7 +1059,8 @@ struct s31_prepared_bench {
 	bool worker_bias_read, worker_bias_test, worker_bias_bit1, worker_bias_ctrl;
 	bool worker_bias_vendor, worker_bias_bit1_attempted;
 	bool worker_rf_pwr, worker_rf_observe, worker_rf_status_active;
-	bool worker_pbus_read;
+	bool worker_pbus_read, worker_pbus_inverse;
+	bool worker_pbus_pending, worker_pbus_debug;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
 	u32 worker_clock_saved[5];
@@ -1762,7 +1764,7 @@ static int s31_runtime_clock_quiet(void *ctx)
 	       !p->worker_rf_attempted && !p->worker_clock_seen &&
 	       !p->worker_fe_clock_attempted && !p->worker_data_attempted &&
 	       !p->worker_bb80_attempted && !p->worker_bias_bit1_attempted &&
-	       !p->worker_bias_m0_store_pending &&
+	       !p->worker_bias_m0_store_pending && !p->worker_pbus_pending &&
 	       p->b->granted &&
 	       p->journal.attempted == p->journal.verified &&
 	       s31_runtime_clock_check(&p->journal);
@@ -1776,6 +1778,8 @@ static void s31_runtime_latch(struct s31_prepared_bench *p)
 		dev_err(p->dev, "modem-worker bias-bit1 change attempted; restoration unverified\n");
 	if (p->worker_bias_m0_store_pending)
 		dev_err(p->dev, "modem-worker bias-m0-test store attempted; verification incomplete\n");
+	if (p->worker_pbus_pending)
+		dev_err(p->dev, "modem-worker PBUS inverse unverified\n");
 	if (p->bbpll_route_attempted)
 		dev_err(p->dev, "modem-runtime BBPLL route attempted; restoration unverified\n");
 	dev_err(p->dev, "modem-runtime fault; owner pinned\n");
@@ -1994,16 +1998,20 @@ static const u32 s31_freq_states[] = {
 
 static int s31_worker_bias_sample(struct s31_prepared_bench *p, const u32 *expected);
 
+#define S31_PBUS_DEBUG_STATUS	0x40800a50
+
 static int s31_worker_freq_check(struct s31_prepared_bench *p, unsigned int stage,
 				 const u32 *ana_expected)
 {
 	u32 fe[3], ana[S31_ANA_OBS_COUNT];
+	u32 status = p->worker_pbus_pending && p->worker_pbus_debug ?
+		     S31_PBUS_DEBUG_STATUS : s31_fe_states[2];
 
 	if (stage >= ARRAY_SIZE(s31_freq_states) || p->worker_fe_stage != 2 ||
 	    !p->worker_bb_checked || p->held_fe[0] || p->held_fe[1] ||
 	    p->held_fe[2] != s31_fe_states[0] ||
 	    s31_runtime_fe_sample(p, fe) ||
-	    fe[0] != s31_freq_states[stage] || fe[1] || fe[2] != s31_fe_states[2] ||
+	    fe[0] != s31_freq_states[stage] || fe[1] || fe[2] != status ||
 	    (ana_expected ?
 	     s31_worker_bias_sample(p, ana_expected) :
 	     (s31_prepared_ana_sample(p, ana) || memcmp(ana, p->held_ana, sizeof(ana)))) ||
@@ -2301,6 +2309,7 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_RF_OBSERVE_MS	30
 /* Four 10 ms polls, plus full checks measured at roughly 6 ms each. */
 #define S31_RF_FINAL_MS		150
+#define S31_PBUS_TRIAL_MS	200
 #define S31_RF_SDM_READ		0x0063
 #define S31_RF_SDM_READY	0x005b0063
 #define S31_RF_SDM_CONF		0xffed
@@ -2619,6 +2628,174 @@ static unsigned int s31_worker_rf_window_ms(const struct s31_prepared_bench *p)
 	return S31_RF_WINDOW_US / 1000 + (p->worker_rf_observe ? S31_RF_OBSERVE_MS : 0);
 }
 
+/*
+ * ECO0 ROM order for the fixed selector 2, bank 1 inverse. All six
+ * configuration words and the four other readback words stay constant.
+ */
+static const struct s31_pbus_state {
+	u32 latch;
+	u32 mode;
+	u32 status;
+	u32 target;
+} s31_pbus_states[] = {
+	{ 0x5ffa0000, 0x3ff87fff, 0x00800a50, 0 },
+	{ 0x5ffa0001, 0x3bf87fff, S31_PBUS_DEBUG_STATUS, 0 },
+	{ 0x5ffac009, 0x3bf87fff, S31_PBUS_DEBUG_STATUS, 0x100 },
+	{ 0x5ffa8009, 0x3bf87fff, S31_PBUS_DEBUG_STATUS, 0 },
+	{ 0x5ffa8008, 0x3ff87fff, 0x00800a50, 0 },
+	{ 0x5ffa0000, 0x3ff87fff, 0x00800a50, 0 },
+};
+
+static bool s31_worker_pbus_sample(struct s31_prepared_bench *p,
+				   const struct s31_pbus_state *state,
+				   u32 alternate_status, bool triggered)
+{
+	static const u32 offsets[] = {
+		0x854, 0x858, 0x85c, 0x860, 0x864, 0x868,
+		0x884, 0x88c, 0x890, 0x894, 0x898, 0x89c, 0x8a0, 0x8a4,
+	};
+	const u32 words[] = {
+		0x06050400, 0x110f0e07, 0x16151412,
+		0x1d1c1b17, 0x2826251e, 0x2d2c2b29,
+		state->latch, state->mode, state->status, 0, state->target, 0, 0, 0,
+	};
+	unsigned int pass, i;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+			u32 value;
+
+			/* Check the target once the trigger has been cleared. */
+			if (triggered && offsets[i] == 0x898)
+				continue;
+			value = readl(p->b->fe + offsets[i]);
+			if (value != words[i] &&
+			    !(offsets[i] == 0x890 && value == alternate_status))
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool s31_worker_pbus_context(struct s31_prepared_bench *p,
+				    const u32 *clocks)
+{
+	return !s31_runtime_verify(p->runtime) &&
+	       s31_worker_rf_pwr_match(p, clocks, S31_RF_PWC_ON) &&
+	       !readl(p->sys + 0x18) && !readl(p->sys + 0x18) &&
+	       s31_worker_bias_time_check(p, 0, false);
+}
+
+static bool s31_worker_pbus_live(struct s31_prepared_bench *p,
+				 const u32 *clocks, ktime_t deadline)
+{
+	return s31_worker_pbus_context(p, clocks) &&
+	       ktime_compare(ktime_get(), deadline) < 0;
+}
+
+static int s31_worker_pbus_trial(struct s31_prepared_bench *p,
+				 const u32 *expected, const u32 *clocks)
+{
+	static const struct {
+		u32 offset;
+		u32 word;
+	} first[] = {
+		{ 0x88c, 0x3bf87fff },
+		{ 0x884, 0x5ffac00b },
+		{ 0x884, 0x5ffa800b },
+		{ 0x884, 0x5ffa8008 },
+	};
+	void __iomem *fe = p->b->fe;
+	ktime_t deadline = ktime_add_us(ktime_get(), S31_PBUS_TRIAL_MS * 1000);
+	u64 margin = S31_PBUS_TRIAL_MS + s31_worker_rf_window_ms(p) +
+		     S31_RF_FINAL_MS;
+	unsigned int stage = 0;
+	bool match;
+
+	if (p->worker_pbus_pending ||
+	    s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false))
+		goto fail;
+	match = s31_worker_pbus_sample(p, &s31_pbus_states[0], s31_pbus_states[0].status, false);
+	if (s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false))
+		goto fail;
+	if (!match || !s31_worker_bias_time_check(p, margin, false))
+		return -ENODATA;
+
+	for (stage = 1; stage < ARRAY_SIZE(s31_pbus_states); stage++) {
+		const struct s31_pbus_state *old = &s31_pbus_states[stage - 1];
+		const struct s31_pbus_state *next = &s31_pbus_states[stage];
+		u32 offset = 0x884, word = next->latch;
+
+		if (!s31_worker_pbus_context(p, clocks))
+			goto fail;
+		if (ktime_compare(ktime_get(), deadline) >= 0) {
+			if (!p->worker_pbus_pending)
+				return -ENODATA;
+			goto fail;
+		}
+		p->worker_pbus_pending = true;
+		if (stage <= ARRAY_SIZE(first)) {
+			struct s31_pbus_state between = *old;
+			u32 first_word = first[stage - 1].word;
+			bool triggered = stage == 2 || stage == 3;
+			ktime_t pair_deadline;
+
+			if (stage == 4)
+				p->worker_pbus_debug = false;
+			writel(first_word, fe + first[stage - 1].offset);
+			pair_deadline = ktime_add_us(ktime_get(), S31_BIAS_POLL_US);
+			if (triggered) {
+				u32 status;
+
+				do {
+					if (!s31_worker_pbus_live(p, clocks, deadline) ||
+					    readl(fe + 0x884) != first_word ||
+					    readl(fe + 0x88c) != old->mode ||
+					    ktime_compare(ktime_get(), pair_deadline) >= 0 ||
+					    ktime_compare(ktime_get(), deadline) >= 0)
+						goto fail;
+					status = readl(fe + 0x890);
+					if ((status & ~BIT(31)) != old->status)
+						goto fail;
+					if (status & BIT(31))
+						udelay(1);
+				} while (status & BIT(31));
+
+				between.latch = first_word;
+			} else if (stage == 1) {
+				between.mode = next->mode;
+			} else {
+				between.latch = next->latch;
+				offset = 0x88c;
+				word = next->mode;
+			}
+			if (!s31_worker_pbus_live(p, clocks, deadline) ||
+			    !s31_worker_pbus_sample(p, &between, next->status, triggered) ||
+			    !s31_worker_pbus_live(p, clocks, deadline) ||
+			    ktime_compare(ktime_get(), pair_deadline) >= 0)
+				goto fail;
+		}
+		writel(word, fe + offset);
+		if (!s31_worker_pbus_live(p, clocks, deadline) ||
+		    !s31_worker_pbus_sample(p, next, next->status, false))
+			goto fail;
+		p->worker_pbus_debug = next->status == S31_PBUS_DEBUG_STATUS;
+		if (s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false) ||
+		    !s31_worker_pbus_live(p, clocks, deadline) ||
+		    !s31_worker_pbus_sample(p, next, next->status, false))
+			goto fail;
+	}
+	if (!s31_worker_pbus_live(p, clocks, deadline))
+		goto fail;
+	p->worker_pbus_pending = false;
+	dev_info(p->dev, "modem-worker PBUS inverse verified\n");
+	return 0;
+
+fail:
+	dev_err(p->dev, "modem-worker PBUS inverse stage=%u refused\n", stage);
+	return -EIO;
+}
+
 /* Called with both BIAS stores verified and both uncertainty flags set. */
 static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 				   const u32 *clocks, u32 *sdm, int *observation)
@@ -2683,6 +2860,20 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 		deadline = ktime_add_us(deadline, S31_RF_OBSERVE_MS * 1000);
 		*observation = s31_worker_rf_observe(p, expected, clocks, deadline);
 		if (*observation == -EIO)
+			goto fail;
+	}
+
+	if (p->worker_pbus_inverse && !*observation && *sdm == S31_RF_SDM_READY) {
+		ktime_t start = ktime_get();
+
+		if (ktime_compare(start, deadline) >= 0)
+			goto fail;
+		*observation = s31_worker_pbus_trial(p, expected, clocks);
+		if (*observation == -EIO)
+			goto fail;
+		/* Keep the original remaining RF window for the power inverse. */
+		deadline = ktime_add_us(deadline, ktime_us_delta(ktime_get(), start));
+		if (!s31_worker_pbus_live(p, clocks, deadline))
 			goto fail;
 	}
 
@@ -2911,7 +3102,7 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if ((p->worker_bias_m0_test || p->worker_bias_vendor) &&
 	    (!p->runtime_bbpll_m0 || p->ana_power_expected != 0xc0000000 ||
-	     p->worker_bias_m0_store_pending))
+	     p->worker_bias_m0_store_pending || p->worker_pbus_pending))
 		return -EIO;
 	memcpy(expected, p->held_ana, sizeof(expected));
 	/*
@@ -2944,6 +3135,8 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 		    !s31_worker_rf_pwr_match(p, rf_clocks, 0))
 			return -EOPNOTSUPP;
 		margin += s31_worker_rf_window_ms(p) + S31_RF_FINAL_MS;
+		if (p->worker_pbus_inverse)
+			margin += S31_PBUS_TRIAL_MS;
 	}
 	if (!s31_worker_bias_time(p, margin))
 		return -ESTALE;
@@ -3115,7 +3308,8 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 	mutex_lock(&s31_icg_bench_lock);
 	if (r->closed || s31_icg_bench_fault)
 		goto out;
-	if (p->worker_bias_bit1_attempted || p->worker_bias_m0_store_pending) {
+	if (p->worker_bias_bit1_attempted || p->worker_bias_m0_store_pending ||
+	    p->worker_pbus_pending) {
 		s31_runtime_latch(p);
 		goto out;
 	}
@@ -3665,6 +3859,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_PBUS_INVERSE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_PBUS_READ_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_PBUS_READ_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_RF_OBSERVE_DT))
 		return -EINVAL;
@@ -4178,7 +4376,9 @@ static void s31_owner_detach(struct platform_device *pdev)
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(claims);
 	s31_worker_backend = NULL;
-	if (p && p->runtime) {
+	if (p && p->worker_pbus_pending) {
+		s31_runtime_latch(p);
+	} else if (p && p->runtime) {
 		if (s31_runtime_detach(p->runtime))
 			s31_icg_bench_fault = true;
 	} else if (p && !s31_prepared_session_disposable(&p->session, &p->journal,
@@ -4451,7 +4651,10 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed) {
-		ret = s31_runtime_start(p->runtime);
+		unsigned int dwell_ms = p->worker_pbus_inverse ?
+			S31_RUNTIME_PBUS_DWELL_MS : S31_RUNTIME_DWELL_MS;
+
+		ret = s31_runtime_start(p->runtime, dwell_ms);
 		if (!ret && p->runtime_enabled) {
 			if (s31_prepared_ana_sample(p, p->held_ana) ||
 			    (p->runtime_ana && (p->runtime_bbpll_m0 ?
@@ -4463,8 +4666,8 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 			} else {
 				if (p->b->fe)
 					s31_runtime_fe_log(p, "held", p->held_fe);
-				dev_info(p->dev, "modem-runtime held generation=%llu dwell=1000ms calls=0\n",
-					 p->runtime->session.lease.live.generation);
+				dev_info(p->dev, "modem-runtime held generation=%llu dwell=%ums calls=0\n",
+					 p->runtime->session.lease.live.generation, dwell_ms);
 			}
 		}
 		if (p->runtime_enabled && p->runtime->session.lease.phase == S31_CAL_QUARANTINED)
@@ -5011,6 +5214,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rf_pwr = rf_pwr;
 	p->worker_rf_observe = of_property_present(np, S31_RUNTIME_RF_OBSERVE_DT);
 	p->worker_pbus_read = of_property_present(np, S31_RUNTIME_PBUS_READ_DT);
+	p->worker_pbus_inverse = of_property_present(np, S31_RUNTIME_PBUS_INVERSE_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
