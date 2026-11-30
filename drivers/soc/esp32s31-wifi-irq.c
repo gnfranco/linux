@@ -51,6 +51,7 @@
 #define S31_RUNTIME_CLOCK_PAIR_DT "esp,phy-clk-pair"
 #define S31_RUNTIME_BIAS_READ_DT "esp,phy-bias-read"
 #define S31_RUNTIME_BIAS_REL_DT "esp,phy-bias-rel"
+#define S31_RUNTIME_BBPLL_M0_DT "esp,phy-bb-m0"
 #define S31_RUNTIME_BIAS_TEST_DT "esp,phy-bias-test"
 #define S31_RUNTIME_BIAS_BIT1_DT "esp,phy-bias-bit1"
 #define S31_RUNTIME_BIAS_CTRL_DT "esp,phy-bias-ctl1"
@@ -1034,6 +1035,8 @@ struct s31_prepared_bench {
 	int last_start;
 	unsigned int handoff_stage;
 	bool runtime_enabled, runtime_ana;
+	bool runtime_bbpll_m0, bbpll_route_attempted;
+	u32 bbpll_compare_latch[2];
 	struct delayed_work expiry;
 	__u64 expiry_generation;
 	u32 *held_ana;
@@ -1760,6 +1763,8 @@ static void s31_runtime_latch(struct s31_prepared_bench *p)
 	s31_icg_bench_fault = true;
 	if (p->worker_bias_bit1_attempted)
 		dev_err(p->dev, "modem-worker bias-bit1 change attempted; restoration unverified\n");
+	if (p->bbpll_route_attempted)
+		dev_err(p->dev, "modem-runtime BBPLL route attempted; restoration unverified\n");
 	dev_err(p->dev, "modem-runtime fault; owner pinned\n");
 }
 
@@ -2622,7 +2627,9 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 {
 	struct s31_prepared_bench local = {
 		.dev = dev, .b = b, .sys = sys, .lp = lp,
-		.ana_power_expected = of_property_present(dev->of_node, S31_RUNTIME_BIAS_REL_DT) ?
+		.runtime_bbpll_m0 = of_property_present(dev->of_node, S31_RUNTIME_BBPLL_M0_DT),
+		.ana_power_expected = (of_property_present(dev->of_node, S31_RUNTIME_BIAS_REL_DT) ||
+				       of_property_present(dev->of_node, S31_RUNTIME_BBPLL_M0_DT)) ?
 				      0xc0000000 : 0x40000000,
 		.journal = {
 			.expected = { [S31_PREP_CLK0] = S31_CAL_CLK0_BASE },
@@ -3027,6 +3034,14 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_BBPLL_M0_DT) &&
+	    (claims == dev ||
+	     !of_property_present(dev->of_node, S31_RUNTIME_ANA_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_FE_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_BIAS_REL_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_BIAS_REL_DT) &&
 	    (claims == dev ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_CLOCK_PAIR_DT) ||
@@ -3643,6 +3658,118 @@ out:
 }
 static DEVICE_ATTR_ADMIN_RO(pau_audit);
 
+/*
+ * Isolated comparison, no worker or BIAS operations. Only the documented
+ * BBPLL route bit may change. CTRL0/1 are read-result latches, never replay
+ * an old word to "restore" them. Pin the owner on any uncertain transition.
+ */
+static bool s31_bbpll_compare_time(struct s31_prepared_bench *p, u64 margin)
+{
+	u64 now = s31_runtime_now_ms(p);
+
+	return now < p->runtime->deadline_ms &&
+	       p->runtime->deadline_ms - now > margin;
+}
+
+static bool s31_bbpll_compare_check(struct s31_prepared_bench *p,
+				    const u32 *expected, u64 margin)
+{
+	u32 sample[S31_ANA_OBS_COUNT];
+
+	if (!s31_bbpll_compare_time(p, margin) ||
+	    s31_prepared_ana_sample(p, sample) ||
+	    !s31_bbpll_compare_time(p, margin))
+		return false;
+
+	/* Permit only the already qualified master1 selector RO status. */
+	if (expected[S31_ANA_OBS_CFG] == 0xff7d &&
+	    expected[S31_ANA_OBS_ROUTE] == 4)
+		sample[S31_ANA_OBS_TIMING1] &= ~BIT(24);
+
+	return !memcmp(sample, expected, sizeof(sample));
+}
+
+static int s31_runtime_bbpll_compare(struct s31_prepared_bench *p)
+{
+	void __iomem *ana = p->b->ana;
+	u32 expected[S31_ANA_OBS_COUNT], baseline[S31_ANA_OBS_COUNT];
+	u32 result[2] = { 0, 0 }, status;
+	unsigned int i, j, master, latch;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!p->runtime_bbpll_m0 || p->ana_power_expected != 0xc0000000 ||
+	    p->bbpll_route_attempted)
+		return -EIO;
+
+	memcpy(expected, p->held_ana, sizeof(expected));
+	memcpy(baseline, expected, sizeof(baseline));
+	if (baseline[S31_ANA_OBS_CTRL0] != p->bbpll_compare_latch[0] ||
+	    baseline[S31_ANA_OBS_CTRL1] != p->bbpll_compare_latch[1])
+		return -EIO;
+	baseline[S31_ANA_OBS_CTRL0] = 0;
+	baseline[S31_ANA_OBS_CTRL1] = 0;
+	if (!s31_runtime_ana_reference(baseline))
+		return -EIO;
+
+	for (i = 0; i < 2; i++) {
+		master = 1 - i;
+		latch = master ? S31_ANA_OBS_CTRL1 : S31_ANA_OBS_CTRL0;
+		if (!s31_bbpll_compare_check(p, expected, 50))
+			return -EIO;
+
+		if (!master) {
+			p->bbpll_route_attempted = true;
+			expected[S31_ANA_OBS_ROUTE] = 4 | S31_ANA_BBPLL_ROUTE;
+			writel(expected[S31_ANA_OBS_ROUTE], ana + S31_ANA_CONF2);
+			if (!s31_bbpll_compare_check(p, expected, 30))
+				return -EIO;
+		}
+
+		expected[S31_ANA_OBS_CFG] = 0xff7d;
+		writel(expected[S31_ANA_OBS_CFG], ana + S31_ANA_CONF1);
+		for (j = 0; j < 2; j++) {
+			if (!s31_bbpll_compare_check(p, expected, 10))
+				return -EIO;
+
+			/* Fixed read of BBPLL reg8, WR and reserved bit26 clear. */
+			writel(S31_ANA_BBPLL_STATUS, ana + master * 4);
+			if (readl_poll_timeout(ana + master * 4, status,
+					       !(status & S31_ANA_BUSY), 1, 10000) ||
+			    !s31_runtime_bbpll_result(status))
+				return -EIO;
+			expected[latch] = status;
+			if (!s31_bbpll_compare_check(p, expected, 0))
+				return -EIO;
+			if (j && result[master] != status)
+				return -EIO;
+			result[master] = status;
+		}
+		if (!s31_bbpll_compare_check(p, expected, 0))
+			return -EIO;
+		expected[S31_ANA_OBS_CFG] = 0x2d;
+		writel(0x2d, ana + S31_ANA_CONF1);
+		if (!s31_bbpll_compare_check(p, expected, 0))
+			return -EIO;
+	}
+
+	/* Restore the route only under the verified live grant and idle state. */
+	expected[S31_ANA_OBS_ROUTE] = 4;
+	writel(4, ana + S31_ANA_CONF2);
+	if (!s31_bbpll_compare_check(p, expected, 0))
+		return -EIO;
+	p->bbpll_route_attempted = false;
+	if (result[0] != result[1])
+		return -EIO;
+
+	/* Only the two qualified read-result latches differ from baseline. */
+	memcpy(p->held_ana, expected, sizeof(expected));
+	p->bbpll_compare_latch[0] = result[0];
+	p->bbpll_compare_latch[1] = result[1];
+	dev_info(p->dev, "modem-runtime-bbpll-compare generation=%llu master0=%08x master1=%08x route=00000004 cfg=0000002d\n",
+		 p->runtime->session.lease.live.generation, result[0], result[1]);
+	return 0;
+}
+
 static int s31_start_hold_locked(struct s31_prepared_bench *p)
 {
 	int ret = -ENODEV;
@@ -3652,7 +3779,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 		ret = s31_runtime_start(p->runtime);
 		if (!ret && p->runtime_enabled) {
 			if (s31_prepared_ana_sample(p, p->held_ana) ||
-			    (p->runtime_ana && s31_runtime_bbpll(p)) ||
+			    (p->runtime_ana && (p->runtime_bbpll_m0 ?
+					       s31_runtime_bbpll_compare(p) :
+					       s31_runtime_bbpll(p))) ||
 			    (p->b->fe && s31_runtime_fe_sample(p, p->held_fe))) {
 				s31_runtime_latch(p);
 				ret = -EIO;
