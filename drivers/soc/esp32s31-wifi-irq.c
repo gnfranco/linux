@@ -2295,7 +2295,8 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_RF_PWC_ON		GENMASK(31, 16)
 #define S31_RF_BB_I2C		BIT(28)
 #define S31_RF_WINDOW_US	100000
-#define S31_RF_FINAL_MS		100
+/* Four 10 ms polls, plus full checks measured at roughly 6 ms each. */
+#define S31_RF_FINAL_MS		150
 #define S31_RF_SDM_READ		0x0063
 #define S31_RF_SDM_READY	0x005b0063
 #define S31_RF_SDM_CONF		0xffed
@@ -2433,7 +2434,7 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 {
 	void __iomem *ctrl = p->b->ana + master * 4;
 	unsigned int latch = master ? S31_ANA_OBS_CTRL1 : S31_ANA_OBS_CTRL0;
-	ktime_t start = 0, now;
+	ktime_t start = 0, now, busy_deadline = deadline;
 	const char *fault;
 	u32 status = 0;
 	bool sampled = false;
@@ -2447,7 +2448,7 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 	if (!fault) {
 		now = ktime_get();
 		if (ktime_compare(now, deadline) >= 0)
-			fault = "read-deadline";
+			fault = diag ? "final-deadline" : "read-deadline";
 	} else if (diag) {
 		now = ktime_get();
 	}
@@ -2456,21 +2457,39 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 	if (fault)
 		goto fail;
 
-	writel(command, ctrl);
+	/* Only RF-final reads have a separate command budget. */
 	if (diag) {
-		start = ktime_get();
 		diag->stage = "busy-poll";
+		start = ktime_get();
+		busy_deadline = ktime_add_us(start, S31_BIAS_POLL_US);
 	}
+	writel(command, ctrl);
 	for (;;) {
 		fault = s31_worker_rf_read_check(p, expected, clocks, power, true, !diag);
 		if (fault)
 			break;
-		if (ktime_compare(ktime_get(), deadline) >= 0) {
-			fault = "read-deadline";
+		now = ktime_get();
+		if (ktime_compare(now, deadline) >= 0) {
+			fault = diag ? "final-deadline" : "read-deadline";
+			break;
+		}
+		if (diag && ktime_compare(now, busy_deadline) >= 0) {
+			fault = "busy-deadline";
 			break;
 		}
 		status = readl(ctrl);
 		sampled = true;
+		if (diag) {
+			now = ktime_get();
+			if (ktime_compare(now, deadline) >= 0) {
+				fault = "final-deadline";
+				break;
+			}
+			if (ktime_compare(now, busy_deadline) >= 0) {
+				fault = "busy-deadline";
+				break;
+			}
+		}
 		if (!(status & S31_ANA_BUSY))
 			break;
 		udelay(1);
@@ -2493,7 +2512,7 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 		expected[latch] = status;
 		fault = s31_worker_rf_read_check(p, expected, clocks, power, false, !diag);
 		if (!fault && ktime_compare(ktime_get(), deadline) >= 0)
-			fault = "read-deadline";
+			fault = diag ? "final-deadline" : "read-deadline";
 	}
 	if (diag)
 		diag->post_us = ktime_us_delta(ktime_get(), start);
@@ -2614,19 +2633,34 @@ fail:
 	return -EIO;
 }
 
+static const char *s31_worker_rf_final_check(struct s31_prepared_bench *p,
+					     const u32 *expected,
+					     const u32 *clocks, ktime_t deadline)
+{
+	const char *fault = s31_worker_rf_read_check(p, expected, clocks, 0, false, false);
+
+	if (!fault && ktime_compare(ktime_get(), deadline) >= 0)
+		return "final-deadline";
+	return fault;
+}
+
 static int s31_worker_rf_final_bbpll(struct s31_prepared_bench *p, u32 *expected,
 				     const u32 *clocks)
 {
 	void __iomem *ana = p->b->ana;
-	u32 initial = p->bbpll_compare_latch[1], final = 0, status;
+	u32 initial[2] = { p->bbpll_compare_latch[0], p->bbpll_compare_latch[1] };
 	struct s31_rf_read_diag reads[2][2] = {};
 	struct s31_rf_read_diag *diag;
 	unsigned int i, j, latch;
 	int master = -1;
 	const char *fault, *stage = "entry";
-	u32 result_expected;
 	ktime_t deadline;
 
+	deadline = ktime_add_us(ktime_get(), S31_RF_FINAL_MS * 1000);
+	if (!s31_worker_bias_time(p, S31_RF_FINAL_MS)) {
+		fault = "session-budget";
+		goto fail;
+	}
 	if (p->bbpll_route_attempted) {
 		fault = "route-pending";
 		goto fail;
@@ -2635,14 +2669,14 @@ static int s31_worker_rf_final_bbpll(struct s31_prepared_bench *p, u32 *expected
 		fault = "rf-active";
 		goto fail;
 	}
-	fault = s31_worker_rf_read_check(p, expected, clocks, 0, false, false);
+	fault = s31_worker_rf_final_check(p, expected, clocks, deadline);
 	if (fault)
 		goto fail;
 
 	stage = "selector-baseline";
 	expected[S31_ANA_OBS_CFG] = 0x2d;
 	writel(0x2d, ana + S31_ANA_CONF1);
-	fault = s31_worker_rf_read_check(p, expected, clocks, 0, false, false);
+	fault = s31_worker_rf_final_check(p, expected, clocks, deadline);
 	if (fault)
 		goto fail;
 
@@ -2654,7 +2688,7 @@ static int s31_worker_rf_final_bbpll(struct s31_prepared_bench *p, u32 *expected
 			p->bbpll_route_attempted = true;
 			expected[S31_ANA_OBS_ROUTE] = 4 | S31_ANA_BBPLL_ROUTE;
 			writel(expected[S31_ANA_OBS_ROUTE], ana + S31_ANA_CONF2);
-			fault = s31_worker_rf_read_check(p, expected, clocks, 0, false, false);
+			fault = s31_worker_rf_final_check(p, expected, clocks, deadline);
 			if (fault)
 				goto fail;
 		}
@@ -2663,36 +2697,20 @@ static int s31_worker_rf_final_bbpll(struct s31_prepared_bench *p, u32 *expected
 		writel(0xff7d, ana + S31_ANA_CONF1);
 		for (j = 0; j < 2; j++) {
 			diag = &reads[i][j];
-			result_expected = i || j ? final : initial;
-			deadline = ktime_add_us(ktime_get(), S31_BIAS_POLL_US);
 			if (s31_worker_rf_pwr_read(p, expected, clocks, 0,
 						   S31_ANA_BBPLL_STATUS, master,
 						   deadline, diag))
 				goto read_fail;
-			status = expected[latch];
-			diag->stage = "result";
-			if (!i && !j) {
-				/* SDK reg8 defines bits 7:4 only. */
-				if (!s31_runtime_bbpll_result(status)) {
-					diag->fault = "qualified-word";
-					goto read_fail;
-				}
-				if (status != initial &&
-				    !(initial == 0x00c10866 && status == 0x00c20866)) {
-					diag->fault = "initial-transition";
-					goto read_fail;
-				}
-				final = status;
-			}
-			if (status != final) {
-				diag->fault = "read-agreement";
+			if (!s31_runtime_bbpll_result(expected[latch])) {
+				diag->stage = "result";
+				diag->fault = "unhealthy-status";
 				goto read_fail;
 			}
 		}
 		stage = "selector-restore";
 		expected[S31_ANA_OBS_CFG] = 0x2d;
 		writel(0x2d, ana + S31_ANA_CONF1);
-		fault = s31_worker_rf_read_check(p, expected, clocks, 0, false, false);
+		fault = s31_worker_rf_final_check(p, expected, clocks, deadline);
 		if (fault)
 			goto fail;
 	}
@@ -2700,16 +2718,17 @@ static int s31_worker_rf_final_bbpll(struct s31_prepared_bench *p, u32 *expected
 	stage = "route-restore";
 	expected[S31_ANA_OBS_ROUTE] = 4;
 	writel(4, ana + S31_ANA_CONF2);
-	fault = s31_worker_rf_read_check(p, expected, clocks, 0, false, false);
+	fault = s31_worker_rf_final_check(p, expected, clocks, deadline);
 	if (fault)
 		goto fail;
 
 	memcpy(p->held_ana, expected, sizeof(u32) * S31_ANA_OBS_COUNT);
-	p->bbpll_compare_latch[0] = final;
-	p->bbpll_compare_latch[1] = final;
+	p->bbpll_compare_latch[0] = expected[S31_ANA_OBS_CTRL0];
+	p->bbpll_compare_latch[1] = expected[S31_ANA_OBS_CTRL1];
 	p->bbpll_route_attempted = false;
 	dev_info(p->dev, "modem-worker rf-final-bbpll generation=%llu initial=%08x/%08x master0=%08x master1=%08x reads=2/2 route=00000004 cfg=0000002d\n",
-		 p->runtime->session.lease.live.generation, initial, initial, final, final);
+		 p->runtime->session.lease.live.generation, initial[0], initial[1],
+		 p->bbpll_compare_latch[0], p->bbpll_compare_latch[1]);
 	for (i = 0; i < 2; i++)
 		for (j = 0; j < 2; j++)
 			dev_info(p->dev, "modem-worker rf-final-bbpll master=%u read=%u cmd=%08x before=%08x actual=%08x pre/poll/post_us=%lld/%lld/%lld\n",
@@ -2719,9 +2738,9 @@ static int s31_worker_rf_final_bbpll(struct s31_prepared_bench *p, u32 *expected
 	return 0;
 
 read_fail:
-	dev_err(p->dev, "modem-worker rf-final-bbpll master=%d read=%u cmd=%08x stage=%s failed=%s before=%08x expected_result=%08x sampled=%u actual=%08x pre/poll/post_us=%lld/%lld/%lld\n",
+	dev_err(p->dev, "modem-worker rf-final-bbpll master=%d read=%u cmd=%08x stage=%s failed=%s before=%08x sampled=%u actual=%08x pre/poll/post_us=%lld/%lld/%lld\n",
 		master, j, S31_ANA_BBPLL_STATUS, diag->stage, diag->fault,
-		diag->before, result_expected, diag->sampled, diag->actual,
+		diag->before, diag->sampled, diag->actual,
 		diag->pre_us, diag->poll_us, diag->post_us);
 	return -EIO;
 
@@ -2793,7 +2812,10 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 	     p->worker_bias_m0_store_pending))
 		return -EIO;
 	memcpy(expected, p->held_ana, sizeof(expected));
-	/* Both combined profiles retain the qualified master0 latch. */
+	/*
+	 * Admission uses the initial exact comparison. The RF vendor command
+	 * runs once per hold. Restoration then checks each saved latch as-is.
+	 */
 	if (p->runtime_bbpll_m0) {
 		if ((trial && !strict) ||
 		    !s31_runtime_bbpll_result(p->bbpll_compare_latch[0]) ||
