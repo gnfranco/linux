@@ -3675,18 +3675,31 @@ static bool s31_bbpll_compare_check(struct s31_prepared_bench *p,
 				    const u32 *expected, u64 margin)
 {
 	u32 sample[S31_ANA_OBS_COUNT];
+	unsigned int i;
 
 	if (!s31_bbpll_compare_time(p, margin) ||
 	    s31_prepared_ana_sample(p, sample) ||
-	    !s31_bbpll_compare_time(p, margin))
+	    !s31_bbpll_compare_time(p, margin)) {
+		dev_err(p->dev, "modem-bbpll-compare grant/sample/deadline refused route=%08x cfg=%08x margin=%llu\n",
+			expected[S31_ANA_OBS_ROUTE], expected[S31_ANA_OBS_CFG],
+			margin);
 		return false;
+	}
 
 	/* Permit only the already qualified master1 selector RO status. */
 	if (expected[S31_ANA_OBS_CFG] == 0xff7d &&
 	    expected[S31_ANA_OBS_ROUTE] == 4)
 		sample[S31_ANA_OBS_TIMING1] &= ~BIT(24);
 
-	return !memcmp(sample, expected, sizeof(sample));
+	for (i = 0; i < ARRAY_SIZE(sample); i++) {
+		if (sample[i] != expected[i]) {
+			dev_err(p->dev, "modem-bbpll-compare mismatch index=%u got=%08x expected=%08x route=%08x cfg=%08x\n",
+				i, sample[i], expected[i],
+				expected[S31_ANA_OBS_ROUTE], expected[S31_ANA_OBS_CFG]);
+			return false;
+		}
+	}
+	return true;
 }
 
 static int s31_runtime_bbpll_compare(struct s31_prepared_bench *p)
@@ -3735,13 +3748,19 @@ static int s31_runtime_bbpll_compare(struct s31_prepared_bench *p)
 			writel(S31_ANA_BBPLL_STATUS, ana + master * 4);
 			if (readl_poll_timeout(ana + master * 4, status,
 					       !(status & S31_ANA_BUSY), 1, 10000) ||
-			    !s31_runtime_bbpll_result(status))
+			    !s31_runtime_bbpll_result(status)) {
+				dev_err(p->dev, "modem-bbpll-compare master=%u read=%u invalid completion status=%08x\n",
+					master, j, status);
 				return -EIO;
+			}
 			expected[latch] = status;
 			if (!s31_bbpll_compare_check(p, expected, 0))
 				return -EIO;
-			if (j && result[master] != status)
+			if (j && result[master] != status) {
+				dev_err(p->dev, "modem-bbpll-compare master=%u inconsistent reads=%08x/%08x\n",
+					master, result[master], status);
 				return -EIO;
+			}
 			result[master] = status;
 		}
 		if (!s31_bbpll_compare_check(p, expected, 0))
@@ -3758,8 +3777,11 @@ static int s31_runtime_bbpll_compare(struct s31_prepared_bench *p)
 	if (!s31_bbpll_compare_check(p, expected, 0))
 		return -EIO;
 	p->bbpll_route_attempted = false;
-	if (result[0] != result[1])
+	if (result[0] != result[1]) {
+		dev_err(p->dev, "modem-bbpll-compare master mismatch=%08x/%08x\n",
+			result[0], result[1]);
 		return -EIO;
+	}
 
 	/* Only the two qualified read-result latches differ from baseline. */
 	memcpy(p->held_ana, expected, sizeof(expected));
