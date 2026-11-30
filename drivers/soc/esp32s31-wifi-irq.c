@@ -2472,8 +2472,17 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 	stage = 7;
 	writel(0, pmu + S31_RF_PWC);
 	p->worker_rf_status_active = false;
-	if (!s31_worker_rf_pwr_match(p, clocks, 0) ||
-	    s31_worker_bias_check(p, expected, true) ||
+	if (!s31_worker_rf_pwr_match(p, clocks, 0))
+		goto fail;
+	/* Power-off can clear only the observed RO TIMING1 bit24. */
+	timing = readl(p->b->ana + 0x0c);
+	if ((timing != expected[S31_ANA_OBS_TIMING1] &&
+	     !(expected[S31_ANA_OBS_TIMING1] == 0x07000000 &&
+	       timing == 0x06000000 && bias_timing == 0x06000000)) ||
+	    timing != readl(p->b->ana + 0x0c))
+		goto fail;
+	expected[S31_ANA_OBS_TIMING1] = timing;
+	if (s31_worker_bias_check(p, expected, true) ||
 	    !s31_worker_rf_pwr_match(p, clocks, 0) ||
 	    !s31_worker_bias_time(p, 0) ||
 	    ktime_compare(ktime_get(), deadline) >= 0)
