@@ -50,6 +50,7 @@
 #define S31_RUNTIME_FE_CLOCK_DT "esp,phy-fe-clock"
 #define S31_RUNTIME_CLOCK_PAIR_DT "esp,phy-clk-pair"
 #define S31_RUNTIME_BIAS_READ_DT "esp,phy-bias-read"
+#define S31_RUNTIME_BIAS_REL_DT "esp,phy-bias-rel"
 #define S31_RUNTIME_BIAS_TEST_DT "esp,phy-bias-test"
 #define S31_RUNTIME_BIAS_BIT1_DT "esp,phy-bias-bit1"
 #define S31_RUNTIME_BIAS_CTRL_DT "esp,phy-bias-ctl1"
@@ -1052,7 +1053,7 @@ struct s31_prepared_bench {
 	struct device *dev;
 	struct s31_icg_bench *b;
 	void __iomem *sys, *lp;
-	u32 ctrl, xtal, pmu_clk, pmu_power;
+	u32 ctrl, xtal, pmu_clk, pmu_power, ana_power_expected;
 };
 
 /* Observations only. The caller must enforce the phase-specific policy. */
@@ -1071,6 +1072,8 @@ static int s31_prepared_check_hw(struct s31_prepared_journal *j)
 	    regmap_read(b->hp, S31_HP_MODEM_CONF, &conf) || conf != w[S31_PREP_PLL] ||
 	    regmap_read(b->hp, S31_HP_MODEM_CTRL0, &ctrl) || ctrl != p->ctrl ||
 	    readl(b->pmu + S31_PMU_PWR_STATE) != p->pmu_power ||
+	    (p->ana_power_expected == 0xc0000000 &&
+	     readl(b->pmu + 0x208) != p->ana_power_expected) ||
 	    (readl(b->pmu + S31_PMU_CLK_STATE0) &
 	     (S31_PMU_ICG_CODE_MASK | S31_PMU_ICG_SWITCH)) != state ||
 	    readl(b->pmu + S31_PMU_ACTIVE_ICG_MODEM) != w[S31_PREP_SELECT] ||
@@ -1264,7 +1267,7 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if (!ana || s31_prepared_session_verify(session) ||
-	    readl(p->b->pmu + 0x208) != 0x40000000)
+	    readl(p->b->pmu + 0x208) != p->ana_power_expected)
 		return -EIO;
 	sample[S31_ANA_OBS_DATE] = readl(ana + S31_ANA_DATE);
 	if ((sample[S31_ANA_OBS_DATE] & GENMASK(27, 0)) != S31_ANA_DATE_ID)
@@ -1272,7 +1275,7 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 	for (i = 1; i < ARRAY_SIZE(offsets); i++)
 		sample[i] = readl(ana + offsets[i]);
 	if (s31_prepared_session_verify(session) ||
-	    readl(p->b->pmu + 0x208) != 0x40000000)
+	    readl(p->b->pmu + 0x208) != p->ana_power_expected)
 		return -EIO;
 	second[S31_ANA_OBS_DATE] = readl(ana + S31_ANA_DATE);
 	if ((second[S31_ANA_OBS_DATE] & GENMASK(27, 0)) != S31_ANA_DATE_ID)
@@ -1280,7 +1283,7 @@ static int s31_prepared_ana_sample(struct s31_prepared_bench *p, u32 *sample)
 	for (i = 1; i < ARRAY_SIZE(offsets); i++)
 		second[i] = readl(ana + offsets[i]);
 	if (!s31_prepared_ana_samples_match(sample, second) ||
-	    readl(p->b->pmu + 0x208) != 0x40000000 ||
+	    readl(p->b->pmu + 0x208) != p->ana_power_expected ||
 	    s31_prepared_session_verify(session))
 		return -EIO;
 	return 0;
@@ -1713,9 +1716,13 @@ static int s31_runtime_clock_grant(void *ctx)
 	return system_state == SYSTEM_RUNNING && p->runtime_enabled &&
 	       !p->runtime->closed && !s31_icg_bench_fault &&
 	       p->handoff_stage == 3 && s31_fe_sar_baseline(p->b) &&
+	       (p->ana_power_expected != 0xc0000000 ||
+		readl(p->b->pmu + 0x208) == p->ana_power_expected) &&
 	       s31_handoff_control_raw(p, lp, S31_REGDMA_RST_EN) &&
 	       !s31_sar_read(p->dev, p->b, "runtime-grant", false) &&
-	       s31_handoff_control_raw(p, lp, S31_REGDMA_RST_EN);
+	       s31_handoff_control_raw(p, lp, S31_REGDMA_RST_EN) &&
+	       (p->ana_power_expected != 0xc0000000 ||
+		readl(p->b->pmu + 0x208) == p->ana_power_expected);
 }
 
 static bool s31_runtime_write_allowed(struct s31_icg_bench *b)
@@ -1788,7 +1795,7 @@ static bool s31_runtime_ana_step(struct s31_prepared_bench *p, u32 cfg, u32 ctrl
 	u32 date, first, second, conf, route, timing0, timing1, burst, arb;
 
 	if (s31_runtime_verify(p->runtime) ||
-	    readl(p->b->pmu + 0x208) != 0x40000000) {
+	    readl(p->b->pmu + 0x208) != p->ana_power_expected) {
 		dev_err(p->dev, "modem-runtime-bbpll grant/power check failed\n");
 		return false;
 	}
@@ -2148,7 +2155,7 @@ static int s31_worker_fe_clock_start(struct s31_prepared_bench *p)
 	    p->worker_clock_saved[1] != 5 ||
 	    p->worker_clock_saved[2] != 0x5dc00000 ||
 	    p->worker_clock_saved[3] != 0x2100e408 ||
-	    p->worker_clock_saved[4] != 0x40000000 ||
+	    p->worker_clock_saved[4] != p->ana_power_expected ||
 	    s31_worker_fe_clock_check(p, &bb, NULL))
 		return -EIO;
 	if (s31_runtime_now_ms(p) >= p->runtime->deadline_ms)
@@ -2615,6 +2622,8 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 {
 	struct s31_prepared_bench local = {
 		.dev = dev, .b = b, .sys = sys, .lp = lp,
+		.ana_power_expected = of_property_present(dev->of_node, S31_RUNTIME_BIAS_REL_DT) ?
+				      0xc0000000 : 0x40000000,
 		.journal = {
 			.expected = { [S31_PREP_CLK0] = S31_CAL_CLK0_BASE },
 		},
@@ -2643,6 +2652,14 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 		b = p->b;
 		ops.ctx = p;
 		dev_set_drvdata(claims, p);
+	}
+	if (p->ana_power_expected == 0xc0000000) {
+		u32 actual = readl(b->pmu + 0x208);
+
+		dev_info(dev, "modem-perif-regi2c expected=%08x actual=%08x\n",
+			 p->ana_power_expected, actual);
+		if (actual != p->ana_power_expected)
+			return -EAGAIN;
 	}
 	p->pmu_clk = readl(b->pmu + S31_PMU_CLK_STATE0);
 	p->pmu_power = readl(b->pmu + S31_PMU_PWR_STATE);
@@ -3010,6 +3027,15 @@ static int esp32s31_wifi_pmu_snapshot(struct platform_device *pdev,
 /* Validate the profile before IRQ lookups can program a route. */
 static int s31_check_profile(struct device *dev, struct device *claims)
 {
+	if (of_property_present(dev->of_node, S31_RUNTIME_BIAS_REL_DT) &&
+	    (claims == dev ||
+	     !of_property_present(dev->of_node, S31_RUNTIME_CLOCK_PAIR_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_BIAS_READ_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_BIAS_TEST_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_BIAS_BIT1_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_BIAS_CTRL_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_BIAS_READ_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_CLOCK_PAIR_DT))
 		return -EINVAL;
@@ -4131,18 +4157,20 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 {
 	struct s31_prepared_bench *p = dev_get_drvdata(claims);
 	bool bias_read = of_property_present(np, S31_RUNTIME_BIAS_READ_DT);
+	bool bias_rel = of_property_present(np, S31_RUNTIME_BIAS_REL_DT);
 	bool bias_test = of_property_present(np, S31_RUNTIME_BIAS_TEST_DT);
 	bool bias_bit1 = of_property_present(np, S31_RUNTIME_BIAS_BIT1_DT);
 	bool bias_ctrl = of_property_present(np, S31_RUNTIME_BIAS_CTRL_DT);
 	int ret;
 
 	lockdep_assert_held(&s31_owner_lock);
-	if (bias_read + bias_test + bias_bit1 + bias_ctrl > 1)
+	if (bias_read + bias_rel + bias_test + bias_bit1 + bias_ctrl > 1)
 		return -EINVAL;
-	if ((bias_test || bias_bit1 || bias_ctrl) &&
+	if ((bias_rel || bias_test || bias_bit1 || bias_ctrl) &&
 	    !of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT))
 		return -EINVAL;
-	if (!p || !p->runtime_enabled || !p->b->fe)
+	if (!p || !p->runtime_enabled || !p->b->fe ||
+	    p->ana_power_expected != (bias_rel ? 0xc0000000 : 0x40000000))
 		return -EINVAL;
 	ret = misc_register(&s31_worker_misc);
 	if (ret)
@@ -4152,7 +4180,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_clock = of_property_present(np, S31_RUNTIME_CLOCK_DT);
 	p->worker_fe_clock = of_property_present(np, S31_RUNTIME_FE_CLOCK_DT);
 	p->worker_clock_pair = of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT);
-	p->worker_bias_read = bias_read || bias_test || bias_bit1 || bias_ctrl;
+	p->worker_bias_read = bias_read || bias_rel || bias_test || bias_bit1 || bias_ctrl;
 	p->worker_bias_test = bias_test || bias_bit1 || bias_ctrl;
 	p->worker_bias_bit1 = bias_bit1;
 	p->worker_bias_ctrl = bias_ctrl;
