@@ -2474,14 +2474,29 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 	p->worker_rf_status_active = false;
 	if (!s31_worker_rf_pwr_match(p, clocks, 0))
 		goto fail;
-	/* Power-off can clear only the observed RO TIMING1 bit24. */
-	timing = readl(p->b->ana + 0x0c);
-	if ((timing != expected[S31_ANA_OBS_TIMING1] &&
-	     !(expected[S31_ANA_OBS_TIMING1] == 0x07000000 &&
-	       timing == 0x06000000 && bias_timing == 0x06000000)) ||
-	    timing != readl(p->b->ana + 0x0c))
+	/*
+	 * RO TIMING1 bit24 can clear asynchronously after RF_PWC=0.
+	 * Wait for the exact original word before checking resources
+	 * or issuing another store. No other status transition is admitted.
+	 */
+	if (bias_timing != 0x06000000)
 		goto fail;
-	expected[S31_ANA_OBS_TIMING1] = timing;
+	for (;;) {
+		if (s31_runtime_verify(p->runtime) ||
+		    !s31_worker_rf_pwr_match(p, clocks, 0) ||
+		    !s31_worker_bias_time(p, 0) ||
+		    ktime_compare(ktime_get(), deadline) >= 0)
+			goto fail;
+		timing = readl(p->b->ana + 0x0c);
+		if (timing == bias_timing &&
+		    readl(p->b->ana + 0x0c) == bias_timing)
+			break;
+		if (timing != 0x07000000 ||
+		    expected[S31_ANA_OBS_TIMING1] != 0x07000000)
+			goto fail;
+		udelay(1);
+	}
+	expected[S31_ANA_OBS_TIMING1] = bias_timing;
 	if (s31_worker_bias_check(p, expected, true) ||
 	    !s31_worker_rf_pwr_match(p, clocks, 0) ||
 	    !s31_worker_bias_time(p, 0) ||
