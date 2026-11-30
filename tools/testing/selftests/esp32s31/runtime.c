@@ -419,9 +419,34 @@ static void pbus_dwell(void)
 	puts("PASS: fixed PBUS dwell, rejection, expiry and overflow");
 }
 
+static void pbus_group_dwell(void)
+{
+	struct fixture f;
+
+	init(&f);
+	CHECK(s31_runtime_start(&f.r, 1799) == -EINVAL);
+	CHECK(s31_runtime_start(&f.r, 1801) == -EINVAL);
+	CHECK(!f.writes && !f.moves && !f.arms);
+	CHECK(!s31_runtime_start(&f.r, S31_RUNTIME_PBUS_GROUP_DWELL_MS));
+	CHECK(f.due == 1950 && f.arms == 1 && f.writes == 18);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_PBUS_GROUP_DWELL_MS) == -EBUSY);
+	CHECK(s31_runtime_expire(&f.r, f.generation, f.due - 1) == -EAGAIN);
+	CHECK(f.writes == 18 && f.arms == 1 && f.r.deadline_ms == f.due);
+	CHECK(!s31_runtime_expire(&f.r, f.generation, f.due));
+	CHECK(f.writes == 35 && !memcmp(f.actual, baseline, sizeof(baseline)));
+	CHECK(!s31_runtime_detach(&f.r));
+	init(&f);
+	f.now = ~(__u64)0 - 1799;
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_PBUS_GROUP_DWELL_MS) == -EIO);
+	CHECK(!f.arms);
+	pinned(&f);
+	puts("PASS: fixed PBUS group dwell, expiry and overflow");
+}
+
 int main(void)
 {
 	pbus_dwell();
+	pbus_group_dwell();
 	lifecycle();
 	grant_boundaries();
 	journal_faults();

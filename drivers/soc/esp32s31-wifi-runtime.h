@@ -6,6 +6,7 @@
 
 #define S31_RUNTIME_DWELL_MS 1000U
 #define S31_RUNTIME_PBUS_DWELL_MS 1500U
+#define S31_RUNTIME_PBUS_GROUP_DWELL_MS 1800U
 
 /*
  * Offline PREPARED orchestration. The independent owner zero-initializes
@@ -124,7 +125,9 @@ static inline int s31_runtime_start(struct s31_runtime *r, unsigned int dwell_ms
 	struct s31_cal_lease *l = &r->session.lease;
 	int ret;
 
-	if (dwell_ms != S31_RUNTIME_DWELL_MS && dwell_ms != S31_RUNTIME_PBUS_DWELL_MS)
+	if (dwell_ms != S31_RUNTIME_DWELL_MS &&
+	    dwell_ms != S31_RUNTIME_PBUS_DWELL_MS &&
+	    dwell_ms != S31_RUNTIME_PBUS_GROUP_DWELL_MS)
 		return -EINVAL;
 	if (l->phase == S31_CAL_QUARANTINED)
 		return -EIO;
