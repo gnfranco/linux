@@ -57,6 +57,7 @@
 #define S31_RUNTIME_BBPLL_M0_DT "esp,phy-bb-m0"
 #define S31_RUNTIME_BIAS_TEST_DT "esp,phy-bias-test"
 #define S31_RUNTIME_BIAS_BIT1_DT "esp,phy-bias-bit1"
+#define S31_RUNTIME_BIAS_VENDOR_DT "esp,phy-bias-vnd"
 #define S31_RUNTIME_BIAS_CTRL_DT "esp,phy-bias-ctl1"
 
 /* Read-only fields from ESP32-S31 HP_SYS_CLKRST, not modem MMIO. */
@@ -128,7 +129,7 @@ struct s31_phy_worker {
 	u64 generation;
 	bool started, bb_read, bb_written, fe_read, ana_idle, xtal_read, xtal_written;
 	bool rf_read, rf_written, clock_seen, fe_clock_seen, clock_pair_seen;
-	bool bias_read_seen, bias_test_seen, bias_bit1_seen;
+	bool bias_read_seen, bias_test_seen, bias_bit1_seen, bias_vendor_seen;
 	u32 bb_value;
 };
 
@@ -1052,7 +1053,7 @@ struct s31_prepared_bench {
 	bool worker_fe_clock, worker_fe_clock_attempted;
 	bool worker_clock_pair, worker_data_attempted, worker_bb80_attempted;
 	bool worker_bias_read, worker_bias_test, worker_bias_bit1, worker_bias_ctrl;
-	bool worker_bias_bit1_attempted;
+	bool worker_bias_vendor, worker_bias_bit1_attempted;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
 	u32 worker_clock_saved[5];
@@ -2361,32 +2362,47 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 		0x006a, 0x006a, 0x016a, 0x016a,
 		S31_ANA_BBPLL_STATUS,
 	};
+	static const u32 vendor_tests[] = {
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_WR | 0x00af006a,
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_WR | 0x007f016a,
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_WR | 0x0077016a,
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_WR | 0x0077006a,
+		0x006a, 0x006a, 0x016a, 0x016a,
+		S31_ANA_BBPLL_STATUS,
+	};
+	bool vendor = cmd == S31_PHY_WORKER_BIAS_VENDOR;
 	bool control = cmd == S31_PHY_WORKER_BIAS_CTRL;
 	bool bit1 = cmd == S31_PHY_WORKER_BIAS_BIT1 || control;
 	bool trial = cmd != S31_PHY_WORKER_BIAS_READ;
 	bool m0_test = p->worker_bias_m0_test &&
 		       (cmd == S31_PHY_WORKER_BIAS_TEST ||
 			(cmd == S31_PHY_WORKER_BIAS_BIT1 && p->worker_bias_bit1));
-	bool full_check = bit1 || p->worker_bias_m0_test;
-	const u32 *commands = bit1 ? bit1_tests : trial ? tests : reads;
-	unsigned int count = bit1 ? ARRAY_SIZE(bit1_tests) :
+	bool strict = m0_test || vendor;
+	bool full_check = bit1 || p->worker_bias_m0_test || p->worker_bias_vendor;
+	const u32 *commands = vendor ? vendor_tests : bit1 ? bit1_tests : trial ? tests : reads;
+	unsigned int count = vendor ? ARRAY_SIZE(vendor_tests) :
+			     bit1 ? ARRAY_SIZE(bit1_tests) :
 			     trial ? ARRAY_SIZE(tests) : ARRAY_SIZE(reads);
 	u64 margin = trial ? (count + 1) * (S31_BIAS_POLL_US / 1000) :
 			     S31_BIAS_MARGIN_MS;
 	void __iomem *ana = p->b->ana;
 	u32 expected[S31_ANA_OBS_COUNT], status, bb, results[4];
-	u32 reg1_data = 0x00770000;
+	u32 reg0_data = 0x00770000, reg1_data = 0x00770000;
 	unsigned int i;
 
 	lockdep_assert_held(&s31_icg_bench_lock);
-	if (p->worker_bias_m0_test &&
+	if ((p->worker_bias_m0_test || p->worker_bias_vendor) &&
 	    (!p->runtime_bbpll_m0 || p->ana_power_expected != 0xc0000000 ||
 	     p->worker_bias_m0_store_pending))
 		return -EIO;
 	memcpy(expected, p->held_ana, sizeof(expected));
 	/* Both combined profiles retain the qualified master0 latch. */
 	if (p->runtime_bbpll_m0) {
-		if ((trial && !m0_test) ||
+		if ((trial && !strict) ||
 		    !s31_runtime_bbpll_result(p->bbpll_compare_latch[0]) ||
 		    p->bbpll_compare_latch[0] != p->bbpll_compare_latch[1] ||
 		    expected[S31_ANA_OBS_CTRL0] != p->bbpll_compare_latch[0] ||
@@ -2410,14 +2426,14 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 	for (i = 0; i < count; i++) {
 		u32 command = control && i == 4 ? S31_ANA_WR | 0x0077016a : commands[i];
 		bool write = command & S31_ANA_WR;
-		u32 read_data = command == 0x016a ? reg1_data : 0x00770000;
+		u32 read_data = command == 0x016a ? reg1_data : reg0_data;
 		u32 echo_mask = write ? U32_MAX : ~S31_ANA_RESULT_DATA;
 		u64 poll_ms = S31_BIAS_POLL_US / 1000;
-		u64 post_margin = m0_test ? (count - i) * poll_ms : 0;
+		u64 post_margin = strict ? (count - i) * poll_ms : 0;
 		ktime_t timeout;
 
 		/* Keep a poll interval in reserve for final verification. */
-		if (m0_test || write || (bit1 && p->worker_bias_bit1_attempted))
+		if (strict || write || (bit1 && p->worker_bias_bit1_attempted))
 			poll_ms *= count - i + 1;
 
 		if (command == S31_ANA_BBPLL_STATUS) {
@@ -2444,7 +2460,14 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 			reg1_data = command & S31_ANA_RESULT_DATA;
 		}
 		/* Treat any issued store as uncertain until final verification. */
-		if (m0_test && write)
+		if (vendor && write) {
+			p->worker_bias_bit1_attempted = true;
+			if ((command & 0xffff) == 0x006a)
+				reg0_data = command & S31_ANA_RESULT_DATA;
+			else
+				reg1_data = command & S31_ANA_RESULT_DATA;
+		}
+		if (strict && write)
 			p->worker_bias_m0_store_pending = true;
 		timeout = ktime_add_us(ktime_get(), S31_BIAS_POLL_US);
 		writel(command, ana + 4);
@@ -2498,6 +2521,12 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 	/* CTRL1 is a command latch. Keep the qualified observation only. */
 	p->held_ana[S31_ANA_OBS_CTRL1] = status;
 	p->worker_bias_m0_store_pending = false;
+	if (vendor) {
+		p->worker_bias_bit1_attempted = false;
+		dev_info(p->dev, "modem-worker bias-vendor generation=%llu reg0=af,77 reg1=7f,77 ctrl1=%08x\n",
+			 p->runtime->session.lease.live.generation, status);
+		return 0;
+	}
 	if (bit1) {
 		p->worker_bias_bit1_attempted = false;
 		if (control) {
@@ -2658,7 +2687,8 @@ static int s31_prepared_run(struct device *dev, struct device *claims,
 {
 	bool bias_m0 = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_DT) ||
 		       of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_TEST_DT) ||
-		       of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
+		       of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT) ||
+		       of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	struct s31_prepared_bench local = {
 		.dev = dev, .b = b, .sys = sys, .lp = lp,
 		.runtime_bbpll_m0 = of_property_present(dev->of_node, S31_RUNTIME_BBPLL_M0_DT) ||
@@ -3073,9 +3103,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0 = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_DT);
 	bool bias_m0_test = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_TEST_DT);
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
+	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 
-	if ((bias_m0 || bias_m0_test || bias_m0_bit) &&
-	    (claims == dev || bias_m0 + bias_m0_test + bias_m0_bit > 1 ||
+	if ((bias_m0 || bias_m0_test || bias_m0_bit || bias_vendor) &&
+	    (claims == dev || bias_m0 + bias_m0_test + bias_m0_bit + bias_vendor > 1 ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_ANA_DT) ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_WORKER_DT) ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_CLOCK_PAIR_DT) ||
@@ -4295,18 +4326,22 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		if (!ret)
 			w->clock_pair_seen = true;
 		break;
+	case S31_PHY_WORKER_BIAS_VENDOR:
 	case S31_PHY_WORKER_BIAS_CTRL:
 	case S31_PHY_WORKER_BIAS_BIT1:
 	case S31_PHY_WORKER_BIAS_TEST:
 	case S31_PHY_WORKER_BIAS_READ: {
+		bool vendor = cmd == S31_PHY_WORKER_BIAS_VENDOR;
 		bool control = cmd == S31_PHY_WORKER_BIAS_CTRL;
 		bool bit1 = cmd == S31_PHY_WORKER_BIAS_BIT1 || control;
 		bool trial = cmd == S31_PHY_WORKER_BIAS_TEST;
-		bool *seen = bit1 ? &w->bias_bit1_seen :
+		bool *seen = vendor ? &w->bias_vendor_seen :
+			     bit1 ? &w->bias_bit1_seen :
 			     trial ? &w->bias_test_seen : &w->bias_read_seen;
 
 		ret = -ENOTTY;
-		if (!(control ? p->worker_bias_ctrl : bit1 ? p->worker_bias_bit1 :
+		if (!(vendor ? p->worker_bias_vendor :
+		      control ? p->worker_bias_ctrl : bit1 ? p->worker_bias_bit1 :
 		      trial ? p->worker_bias_test : p->worker_bias_read))
 			break;
 		ret = -ESTALE;
@@ -4317,7 +4352,8 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		ret = -EINVAL;
 		if (!w->clock_pair_seen || !p->worker_data_attempted ||
 		    !p->worker_bb80_attempted || !p->worker_fe_clock_attempted ||
-		    (trial && !w->bias_read_seen) || (bit1 && !w->bias_test_seen))
+		    ((trial || vendor) && !w->bias_read_seen) ||
+		    (bit1 && !w->bias_test_seen))
 			break;
 		ret = -EALREADY;
 		if (*seen)
@@ -4369,19 +4405,20 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	bool bias_test = of_property_present(np, S31_RUNTIME_BIAS_TEST_DT);
 	bool bias_bit1 = of_property_present(np, S31_RUNTIME_BIAS_BIT1_DT);
 	bool bias_ctrl = of_property_present(np, S31_RUNTIME_BIAS_CTRL_DT);
+	bool bias_vendor = of_property_present(np, S31_RUNTIME_BIAS_VENDOR_DT);
+	bool combined = bias_m0 || bias_m0_test || bias_m0_bit || bias_vendor;
 	int ret;
 
 	lockdep_assert_held(&s31_owner_lock);
 	if (bias_read + bias_rel + bias_m0 + bias_m0_test + bias_m0_bit +
-	    bias_test + bias_bit1 + bias_ctrl > 1)
+	    bias_test + bias_bit1 + bias_ctrl + bias_vendor > 1)
 		return -EINVAL;
-	if ((bias_rel || bias_m0 || bias_m0_test || bias_m0_bit ||
-	     bias_test || bias_bit1 || bias_ctrl) &&
+	if ((bias_rel || combined || bias_test || bias_bit1 || bias_ctrl) &&
 	    !of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT))
 		return -EINVAL;
 	if (!p || !p->runtime_enabled || !p->b->fe ||
-	    p->runtime_bbpll_m0 != (bias_m0 || bias_m0_test || bias_m0_bit) ||
-	    p->ana_power_expected != ((bias_rel || bias_m0 || bias_m0_test || bias_m0_bit) ?
+	    p->runtime_bbpll_m0 != combined ||
+	    p->ana_power_expected != ((bias_rel || combined) ?
 				     0xc0000000 : 0x40000000))
 		return -EINVAL;
 	ret = misc_register(&s31_worker_misc);
@@ -4393,12 +4430,13 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_fe_clock = of_property_present(np, S31_RUNTIME_FE_CLOCK_DT);
 	p->worker_clock_pair = of_property_present(np, S31_RUNTIME_CLOCK_PAIR_DT);
 	p->worker_bias_read = bias_read || bias_rel || bias_m0 || bias_m0_test ||
-			      bias_m0_bit || bias_test || bias_bit1 || bias_ctrl;
+			      bias_m0_bit || bias_test || bias_bit1 || bias_ctrl || bias_vendor;
 	p->worker_bias_test = bias_m0_test || bias_m0_bit || bias_test || bias_bit1 || bias_ctrl;
 	/* Both writable combined profiles use the stricter store contract. */
 	p->worker_bias_m0_test = bias_m0_test || bias_m0_bit;
 	p->worker_bias_bit1 = bias_bit1 || bias_m0_bit;
 	p->worker_bias_ctrl = bias_ctrl;
+	p->worker_bias_vendor = bias_vendor;
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);

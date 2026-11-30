@@ -38,4 +38,6 @@
 
 #define S31_PHY_WORKER_BIAS_CTRL	_IO(0xb7, 18)
 
+#define S31_PHY_WORKER_BIAS_VENDOR	_IO(0xb7, 19)
+
 #endif
