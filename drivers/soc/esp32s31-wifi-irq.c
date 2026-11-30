@@ -3686,9 +3686,10 @@ static bool s31_bbpll_compare_check(struct s31_prepared_bench *p,
 		return false;
 	}
 
-	/* Permit only the already qualified master1 selector RO status. */
+	/* The selector changes this RO status bit on either BBPLL route. */
 	if (expected[S31_ANA_OBS_CFG] == 0xff7d &&
-	    expected[S31_ANA_OBS_ROUTE] == 4)
+	    (expected[S31_ANA_OBS_ROUTE] == 4 ||
+	     expected[S31_ANA_OBS_ROUTE] == (4 | S31_ANA_BBPLL_ROUTE)))
 		sample[S31_ANA_OBS_TIMING1] &= ~BIT(24);
 
 	for (i = 0; i < ARRAY_SIZE(sample); i++) {
