@@ -443,10 +443,35 @@ static void pbus_group_dwell(void)
 	puts("PASS: fixed PBUS group dwell, expiry and overflow");
 }
 
+static void sw_timing_dwell(void)
+{
+	struct fixture f;
+
+	init(&f);
+	CHECK(s31_runtime_start(&f.r, 2299) == -EINVAL);
+	CHECK(s31_runtime_start(&f.r, 2301) == -EINVAL);
+	CHECK(!f.writes && !f.moves && !f.arms);
+	CHECK(!s31_runtime_start(&f.r, S31_RUNTIME_SW_TIMING_DWELL_MS));
+	CHECK(f.due == 2450 && f.arms == 1 && f.writes == 18);
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_SW_TIMING_DWELL_MS) == -EBUSY);
+	CHECK(s31_runtime_expire(&f.r, f.generation, f.due - 1) == -EAGAIN);
+	CHECK(f.writes == 18 && f.arms == 1 && f.r.deadline_ms == f.due);
+	CHECK(!s31_runtime_expire(&f.r, f.generation, f.due));
+	CHECK(f.writes == 35 && !memcmp(f.actual, baseline, sizeof(baseline)));
+	CHECK(!s31_runtime_detach(&f.r));
+	init(&f);
+	f.now = ~(__u64)0 - 2299;
+	CHECK(s31_runtime_start(&f.r, S31_RUNTIME_SW_TIMING_DWELL_MS) == -EIO);
+	CHECK(!f.arms);
+	pinned(&f);
+	puts("PASS: fixed REGI2C SW timing dwell, expiry and overflow");
+}
+
 int main(void)
 {
 	pbus_dwell();
 	pbus_group_dwell();
+	sw_timing_dwell();
 	lifecycle();
 	grant_boundaries();
 	journal_faults();
