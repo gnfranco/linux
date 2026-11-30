@@ -1055,7 +1055,7 @@ struct s31_prepared_bench {
 	bool worker_clock_pair, worker_data_attempted, worker_bb80_attempted;
 	bool worker_bias_read, worker_bias_test, worker_bias_bit1, worker_bias_ctrl;
 	bool worker_bias_vendor, worker_bias_bit1_attempted;
-	bool worker_rf_pwr;
+	bool worker_rf_pwr, worker_rf_status_active;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
 	u32 worker_clock_saved[5];
@@ -2145,6 +2145,14 @@ static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb,
 		expected[1] |= BIT(1);
 	if (p->worker_data_attempted)
 		expected[0] = 0x1e7;
+	/*
+	 * ANA_STATUS0[31:24] is RO. Only the observed bit27 transition
+	 * is admitted, only within the checked RF_PWC power interval.
+	 * The double sample above must still match in every bit.
+	 */
+	if (p->worker_rf_pwr && p->worker_rf_status_active && ana_expected &&
+	    expected[3] == 0x2100e408 && clock[3] == 0x2900e408)
+		expected[3] = 0x2900e408;
 	if (memcmp(clock, expected, sizeof(clock))) {
 		if (ana_expected)
 			dev_err(p->dev, "modem-worker bias clock drift fe400=%08x/%08x fe800=%08x/%08x pmu1c=%08x/%08x ana18=%08x/%08x pmu208=%08x/%08x\n",
@@ -2410,25 +2418,32 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 	u32 bias_latch = expected[S31_ANA_OBS_CTRL1];
 	u32 bias_timing = expected[S31_ANA_OBS_TIMING1], timing;
 	ktime_t deadline;
+	unsigned int stage = 0;
 
-	if (!s31_worker_rf_pwr_match(p, clocks, 0))
-		return -EIO;
+	if (p->worker_rf_status_active || !s31_worker_rf_pwr_match(p, clocks, 0))
+		goto fail;
 	usleep_range(100, 150);
+	stage = 1;
 	if (s31_worker_bias_check(p, expected, true) ||
 	    !s31_worker_rf_pwr_match(p, clocks, 0) ||
 	    !s31_worker_rf_pwr_match(p, clocks, 0) ||
-	    !s31_worker_bias_time(p, 1))
-		return -EIO;
+	    !s31_worker_bias_time(p, S31_RF_WINDOW_US / 1000))
+		goto fail;
 
 	deadline = ktime_add_us(ktime_get(), S31_RF_WINDOW_US);
+	stage = 2;
 	writel(S31_RF_PWC_ON, pmu + S31_RF_PWC);
-	if (!s31_worker_rf_pwr_match(p, clocks, S31_RF_PWC_ON) ||
-	    s31_worker_bias_check(p, expected, true) ||
+	if (!s31_worker_rf_pwr_match(p, clocks, S31_RF_PWC_ON))
+		goto fail;
+	p->worker_rf_status_active = true;
+	stage = 3;
+	if (s31_worker_bias_check(p, expected, true) ||
 	    !s31_worker_rf_pwr_match(p, clocks, S31_RF_PWC_ON) ||
 	    !s31_worker_bias_time(p, 0) ||
 	    ktime_compare(ktime_get(), deadline) >= 0)
-		return -EIO;
+		goto fail;
 
+	stage = 4;
 	/* Preserve the complete timing word, including the RO selector status. */
 	timing = readl(p->b->ana + 0x0c);
 	if ((timing & ~BIT(24)) != bias_timing ||
@@ -2437,37 +2452,45 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 	    !s31_worker_rf_pwr_match(p, clocks, S31_RF_PWC_ON) ||
 	    !s31_worker_bias_time(p, 0) ||
 	    ktime_compare(ktime_get(), deadline) >= 0)
-		return -EIO;
+		goto fail;
 
 	/* Clear only the SDM mask bit in the qualified 16-bit selector. */
 	expected[S31_ANA_OBS_TIMING1] = timing;
 	expected[S31_ANA_OBS_CFG] = S31_RF_SDM_CONF;
+	stage = 5;
 	writel(S31_RF_SDM_CONF, conf);
 	if (s31_worker_rf_pwr_read(p, expected, clocks, S31_RF_PWC_ON,
 				   S31_RF_SDM_READ, deadline))
-		return -EIO;
+		goto fail;
 	*sdm = expected[S31_ANA_OBS_CTRL1];
+	stage = 6;
 	if (s31_worker_rf_pwr_read(p, expected, clocks, S31_RF_PWC_ON,
 				   S31_RF_SDM_READ, deadline) ||
 	    expected[S31_ANA_OBS_CTRL1] != *sdm)
-		return -EIO;
+		goto fail;
 
+	stage = 7;
 	writel(0, pmu + S31_RF_PWC);
+	p->worker_rf_status_active = false;
 	if (!s31_worker_rf_pwr_match(p, clocks, 0) ||
 	    s31_worker_bias_check(p, expected, true) ||
 	    !s31_worker_rf_pwr_match(p, clocks, 0) ||
 	    !s31_worker_bias_time(p, 0) ||
 	    ktime_compare(ktime_get(), deadline) >= 0)
-		return -EIO;
+		goto fail;
 
+	stage = 8;
 	expected[S31_ANA_OBS_CFG] = 0xffbd;
 	expected[S31_ANA_OBS_TIMING1] = bias_timing;
 	writel(0xffbd, conf);
 	/* CTRL1 is a command latch. Re-read BIAS reg1 to restore it. */
 	if (s31_worker_rf_pwr_read(p, expected, clocks, 0, 0x016a, deadline) ||
 	    expected[S31_ANA_OBS_CTRL1] != bias_latch)
-		return -EIO;
+		goto fail;
 	return 0;
+fail:
+	dev_err(p->dev, "modem-worker rf-pwr stage=%u refused sdm=%08x\n", stage, *sdm);
+	return -EIO;
 }
 
 static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
