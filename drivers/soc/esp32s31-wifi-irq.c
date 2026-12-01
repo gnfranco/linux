@@ -65,6 +65,7 @@
 #define S31_RUNTIME_PBUS_GROUP_DT "esp,phy-pbus-group"
 #define S31_RUNTIME_BBPLL_REG4_DT "esp,phy-bbpll-reg4-observe"
 #define S31_RUNTIME_MASTER_TERMINAL_DT "esp,phy-master-terminal-trial"
+#define S31_RUNTIME_PWDET_FE_INVENTORY_DT "esp,phy-pwdet-fe-inventory"
 #define S31_RUNTIME_ADC_DIGITAL_DT "esp,phy-adc-digital-trial"
 #define S31_RUNTIME_POWERED_REG4_DT "esp,phy-bbpll-reg4-powered-observe"
 #define S31_RUNTIME_SW_TIMING_DT "esp,phy-regi2c-sw-timing"
@@ -1073,6 +1074,7 @@ struct s31_prepared_bench {
 	bool worker_powered_reg4, worker_powered_reg4_pending;
 	bool worker_adc_digital, worker_adc_digital_pending;
 	bool worker_master_trial;
+	bool worker_pwdet_fe_inventory;
 	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
@@ -3071,6 +3073,55 @@ static bool s31_worker_adc_sample(struct s31_prepared_bench *p, u32 word)
 	return first == word && second == word;
 }
 
+static bool s31_worker_master_check(struct s31_prepared_bench *p,
+				    const u32 *expected, const u32 *clocks,
+				    ktime_t deadline)
+{
+	return s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0) &&
+	       s31_worker_adc_sample(p, 0x16100003) &&
+	       !s31_worker_freq_check(p, 3, expected) &&
+	       ktime_compare(ktime_get(), deadline) < 0 &&
+	       s31_worker_bias_time_check(p, 0, false);
+}
+
+static int s31_worker_pwdet_fe_inventory(struct s31_prepared_bench *p,
+					 const u32 *expected, const u32 *clocks,
+					 ktime_t deadline)
+{
+	static const u32 offsets[] = {
+		0x808, 0x810, 0x814, 0x818, 0x408, 0x40c,
+		0x420, 0x438, 0x444, S31_FE_ADC_DIGITAL, 0x86c, 0x894,
+	};
+	u32 first[ARRAY_SIZE(offsets)];
+	unsigned int pass, i;
+
+	/* The caller has checked the powered master endpoint before pass 0. */
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+			u32 word;
+
+			if (ktime_compare(ktime_get(), deadline) >= 0 ||
+			    !s31_worker_bias_time_check(p, 0, false))
+				return -EIO;
+			word = readl(p->b->fe + offsets[i]);
+			if (!pass)
+				first[i] = word;
+			else if (first[i] != word)
+				return -EIO;
+		}
+		if (!s31_worker_master_check(p, expected, clocks, deadline))
+			return -EIO;
+	}
+
+	dev_info(p->dev,
+		 "S31_PWDET_FE_INVENTORY_RESET_REQUIRED generation=%llu fe808=%08x fe810=%08x fe814=%08x fe818=%08x fe408=%08x fe40c=%08x fe420=%08x fe438=%08x fe444=%08x fe448=%08x fe86c=%08x fe894=%08x\n",
+		 p->runtime->session.lease.live.generation,
+		 first[0], first[1], first[2], first[3], first[4], first[5],
+		 first[6], first[7], first[8], first[9], first[10], first[11]);
+
+	return S31_PHY_WORKER_MASTER_TERMINAL;
+}
+
 /*
  * The store count is a write-ahead terminal state. The independent root
  * owner retains the clock journal and mappings even on driver unbind.
@@ -3111,12 +3162,10 @@ static int s31_worker_master_terminal(struct s31_prepared_bench *p,
 		writel(i ? word | BIT(6) : (word & ~0x600) | 0x400, conf);
 	}
 
-	if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0) ||
-	    !s31_worker_adc_sample(p, 0x16100003) ||
-	    s31_worker_freq_check(p, 3, expected) ||
-	    ktime_compare(ktime_get(), deadline) >= 0 ||
-	    !s31_worker_bias_time_check(p, 0, false))
+	if (!s31_worker_master_check(p, expected, clocks, deadline))
 		return -EIO;
+	if (p->worker_pwdet_fe_inventory)
+		return s31_worker_pwdet_fe_inventory(p, expected, clocks, deadline);
 
 	return S31_PHY_WORKER_MASTER_TERMINAL;
 }
@@ -4336,6 +4385,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
+
+	if (of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_INVENTORY_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MASTER_TERMINAL_DT))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_MASTER_TERMINAL_DT) &&
 	    (claims == dev ||
@@ -5746,6 +5799,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_powered_reg4 = of_property_present(np, S31_RUNTIME_POWERED_REG4_DT);
 	p->worker_adc_digital = of_property_present(np, S31_RUNTIME_ADC_DIGITAL_DT);
 	p->worker_master_trial = of_property_present(np, S31_RUNTIME_MASTER_TERMINAL_DT);
+	p->worker_pwdet_fe_inventory = of_property_present(np, S31_RUNTIME_PWDET_FE_INVENTORY_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
