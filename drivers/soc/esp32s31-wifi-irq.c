@@ -65,6 +65,7 @@
 #define S31_RUNTIME_PBUS_GROUP_DT "esp,phy-pbus-group"
 #define S31_RUNTIME_BBPLL_REG4_DT "esp,phy-bbpll-reg4-observe"
 #define S31_RUNTIME_MASTER_TERMINAL_DT "esp,phy-master-terminal-trial"
+#define S31_RUNTIME_PWDET_FE_PARTIAL_DT "esp,phy-pwdet-fe-partial"
 #define S31_RUNTIME_PWDET_FE_INVENTORY_DT "esp,phy-pwdet-fe-inventory"
 #define S31_RUNTIME_ADC_DIGITAL_DT "esp,phy-adc-digital-trial"
 #define S31_RUNTIME_POWERED_REG4_DT "esp,phy-bbpll-reg4-powered-observe"
@@ -1074,7 +1075,8 @@ struct s31_prepared_bench {
 	bool worker_powered_reg4, worker_powered_reg4_pending;
 	bool worker_adc_digital, worker_adc_digital_pending;
 	bool worker_master_trial;
-	bool worker_pwdet_fe_inventory;
+	bool worker_pwdet_fe_inventory, worker_pwdet_fe_partial;
+	unsigned int worker_pwdet_fe_stores;
 	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
@@ -2345,6 +2347,8 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_FE_ADC_DIGITAL		0x448
 #define S31_FE_ADC_BASE			0x16100000
 #define S31_ADC_DIGITAL_PHASE_MS	100
+/* Two full guarded read passes before the first store and after each store. */
+#define S31_PWDET_FE_PARTIAL_MS		400
 #define S31_ADC_DIGITAL_MS		(2 * S31_ADC_DIGITAL_PHASE_MS)
 /* Two 10 ms commands and full resource checks, then a separate inverse. */
 #define S31_POWERED_REG4_FORWARD_MS	80
@@ -2679,12 +2683,18 @@ unsafe:
 	return -EIO;
 }
 
+static unsigned int s31_worker_adc_window_ms(const struct s31_prepared_bench *p)
+{
+	return S31_ADC_DIGITAL_MS +
+	       (p->worker_pwdet_fe_partial ? S31_PWDET_FE_PARTIAL_MS : 0);
+}
+
 static unsigned int s31_worker_rf_window_ms(const struct s31_prepared_bench *p)
 {
 	return S31_RF_WINDOW_US / 1000 +
 	       (p->worker_rf_observe ? S31_RF_OBSERVE_MS : 0) +
 	       (p->worker_powered_reg4 ? S31_POWERED_REG4_MS : 0) +
-	       (p->worker_adc_digital ? S31_ADC_DIGITAL_MS : 0);
+	       (p->worker_adc_digital ? s31_worker_adc_window_ms(p) : 0);
 }
 
 /*
@@ -2733,7 +2743,8 @@ static const struct s31_pbus_state s31_pbus_group_states[] = {
 static bool s31_worker_pbus_sample(struct s31_prepared_bench *p,
 				   const struct s31_pbus_state *state,
 				   u32 alternate_status,
-				   const struct s31_pbus_state *trigger)
+				   const struct s31_pbus_state *trigger,
+				   u32 fe894)
 {
 	static const u32 offsets[] = {
 		0x854, 0x858, 0x85c, 0x860, 0x864, 0x868,
@@ -2742,7 +2753,7 @@ static bool s31_worker_pbus_sample(struct s31_prepared_bench *p,
 	const u32 words[] = {
 		0x06050400, 0x110f0e07, 0x16151412,
 		0x1d1c1b17, 0x2826251e, 0x2d2c2b29,
-		state->latch, state->mode, state->status, 0,
+		state->latch, state->mode, state->status, fe894,
 		state->target[0], state->target[1], 0, 0,
 	};
 	unsigned int pass, i;
@@ -2804,7 +2815,7 @@ static int s31_worker_pbus_trial(struct s31_prepared_bench *p,
 	if (p->worker_pbus_pending ||
 	    s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false))
 		goto fail;
-	match = s31_worker_pbus_sample(p, &states[0], states[0].status, NULL);
+	match = s31_worker_pbus_sample(p, &states[0], states[0].status, NULL, 0);
 	if (s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false))
 		goto fail;
 	if (!match || (group && !group_admitted) ||
@@ -2823,7 +2834,7 @@ static int s31_worker_pbus_trial(struct s31_prepared_bench *p,
 		u32 offset = 0x884, word = next->latch;
 		bool triggered = next->mask[0] || next->mask[1];
 
-		if (group && !s31_worker_pbus_sample(p, old, old->status, NULL))
+		if (group && !s31_worker_pbus_sample(p, old, old->status, NULL, 0))
 			goto fail;
 
 		if (!s31_worker_pbus_context(p, clocks))
@@ -2885,19 +2896,19 @@ static int s31_worker_pbus_trial(struct s31_prepared_bench *p,
 			}
 			if (!s31_worker_pbus_live(p, clocks, deadline) ||
 			    !s31_worker_pbus_sample(p, &between, next->status,
-						    triggered ? next : NULL) ||
+						    triggered ? next : NULL, 0) ||
 			    !s31_worker_pbus_live(p, clocks, deadline) ||
 			    ktime_compare(ktime_get(), pair_deadline) >= 0)
 				goto fail;
 		}
 		writel(word, fe + offset);
 		if (!s31_worker_pbus_live(p, clocks, deadline) ||
-		    !s31_worker_pbus_sample(p, next, next->status, NULL))
+		    !s31_worker_pbus_sample(p, next, next->status, NULL, 0))
 			goto fail;
 		p->worker_pbus_debug = next->status == S31_PBUS_DEBUG_STATUS;
 		if (s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false) ||
 		    !s31_worker_pbus_live(p, clocks, deadline) ||
-		    !s31_worker_pbus_sample(p, next, next->status, NULL))
+		    !s31_worker_pbus_sample(p, next, next->status, NULL, 0))
 			goto fail;
 		if (group && stage == 5) {
 			peak[0] = next->target[0];
@@ -2945,7 +2956,7 @@ static int s31_worker_sw_timing_trial(struct s31_prepared_bench *p, const u32 *b
 	/* Each double snapshot closes the preceding store and admits the next. */
 	for (;;) {
 		if (s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false) ||
-		    !s31_worker_pbus_sample(p, restored, restored->status, NULL) ||
+		    !s31_worker_pbus_sample(p, restored, restored->status, NULL, 0) ||
 		    !s31_worker_pbus_context(p, clocks))
 			goto fail;
 		if (ktime_compare(ktime_get(), deadline) >= 0 ||
@@ -2975,7 +2986,7 @@ fail:
 
 static bool s31_worker_powered_reg4_check(struct s31_prepared_bench *p,
 					  const u32 *expected, const u32 *clocks,
-					  ktime_t deadline, u64 reserve)
+					  ktime_t deadline, u64 reserve, u32 fe894)
 {
 	const struct s31_pbus_state *restored = &s31_pbus_group_states[0];
 	u32 master = p->worker_master_stores == 2 ? 0x2900e448 : 0x2900e408;
@@ -2983,7 +2994,7 @@ static bool s31_worker_powered_reg4_check(struct s31_prepared_bench *p,
 	return s31_worker_pbus_context(p, clocks) &&
 	       s31_worker_bias_time_check(p, reserve, false) &&
 	       ktime_compare(ktime_get(), deadline) < 0 &&
-	       s31_worker_pbus_sample(p, restored, restored->status, NULL) &&
+	       s31_worker_pbus_sample(p, restored, restored->status, NULL, fe894) &&
 	       s31_worker_pbus_context(p, clocks) &&
 	       readl(p->b->ana + 0x18) == master &&
 	       !s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false) &&
@@ -3014,7 +3025,7 @@ static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 	    expected[S31_ANA_OBS_TIMING0] != 0x07000000 ||
 	    expected[S31_ANA_OBS_TIMING1] != 0x07000000 ||
 	    expected[S31_ANA_OBS_BURST] != 0x40000001 ||
-	    !s31_worker_powered_reg4_check(p, expected, clocks, forward, forward_reserve))
+	    !s31_worker_powered_reg4_check(p, expected, clocks, forward, forward_reserve, 0))
 		goto fail;
 
 	if (!s31_worker_bias_time_check(p, reserve + S31_POWERED_REG4_MS, false))
@@ -3024,13 +3035,13 @@ static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 	stage++;
 	expected[S31_ANA_OBS_ROUTE] = 4 | S31_ANA_BBPLL_ROUTE;
 	writel(expected[S31_ANA_OBS_ROUTE], ana + S31_ANA_CONF2);
-	if (!s31_worker_powered_reg4_check(p, expected, clocks, forward, forward_reserve))
+	if (!s31_worker_powered_reg4_check(p, expected, clocks, forward, forward_reserve, 0))
 		goto fail;
 
 	stage++;
 	expected[S31_ANA_OBS_CFG] = 0xff7d;
 	writel(0xff7d, ana + S31_ANA_CONF1);
-	if (!s31_worker_powered_reg4_check(p, expected, clocks, forward, forward_reserve))
+	if (!s31_worker_powered_reg4_check(p, expected, clocks, forward, forward_reserve, 0))
 		goto fail;
 
 	for (i = 0; i < 2; i++) {
@@ -3038,7 +3049,7 @@ static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 		if (s31_worker_rf_pwr_read(p, expected, clocks, S31_RF_PWC_ON,
 					   S31_ANA_BBPLL_REG4, 0, forward, &diag) ||
 		    !s31_worker_powered_reg4_check(p, expected, clocks, forward,
-						   forward_reserve) ||
+						   forward_reserve, 0) ||
 		    (i && expected[S31_ANA_OBS_CTRL0] != result))
 			goto fail;
 		result = expected[S31_ANA_OBS_CTRL0];
@@ -3049,13 +3060,13 @@ static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 	stage++;
 	expected[S31_ANA_OBS_CFG] = S31_RF_SDM_CONF;
 	writel(S31_RF_SDM_CONF, ana + S31_ANA_CONF1);
-	if (!s31_worker_powered_reg4_check(p, expected, clocks, inverse, reserve))
+	if (!s31_worker_powered_reg4_check(p, expected, clocks, inverse, reserve, 0))
 		goto fail;
 
 	stage++;
 	expected[S31_ANA_OBS_ROUTE] = 4;
 	writel(4, ana + S31_ANA_CONF2);
-	if (!s31_worker_powered_reg4_check(p, expected, clocks, inverse, reserve))
+	if (!s31_worker_powered_reg4_check(p, expected, clocks, inverse, reserve, 0))
 		goto fail;
 	return 0;
 
@@ -3075,41 +3086,47 @@ static bool s31_worker_adc_sample(struct s31_prepared_bench *p, u32 word)
 
 static bool s31_worker_master_check(struct s31_prepared_bench *p,
 				    const u32 *expected, const u32 *clocks,
-				    ktime_t deadline)
+				    ktime_t deadline, u64 reserve, u32 fe894)
 {
-	return s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0) &&
+	return s31_worker_powered_reg4_check(p, expected, clocks, deadline, reserve, fe894) &&
 	       s31_worker_adc_sample(p, 0x16100003) &&
 	       !s31_worker_freq_check(p, 3, expected) &&
 	       ktime_compare(ktime_get(), deadline) < 0 &&
-	       s31_worker_bias_time_check(p, 0, false);
+	       s31_worker_bias_time_check(p, reserve, false);
 }
+
+enum s31_pwdet_fe_word {
+	S31_FE_808, S31_FE_810, S31_FE_814, S31_FE_818, S31_FE_408, S31_FE_40C,
+	S31_FE_420, S31_FE_438, S31_FE_444, S31_FE_448, S31_FE_86C, S31_FE_894,
+};
+
+static const u32 s31_pwdet_fe_offsets[] = {
+	0x808, 0x810, 0x814, 0x818, 0x408, 0x40c,
+	0x420, 0x438, 0x444, S31_FE_ADC_DIGITAL, 0x86c, 0x894,
+};
 
 static int s31_worker_pwdet_fe_inventory(struct s31_prepared_bench *p,
 					 const u32 *expected, const u32 *clocks,
 					 ktime_t deadline)
 {
-	static const u32 offsets[] = {
-		0x808, 0x810, 0x814, 0x818, 0x408, 0x40c,
-		0x420, 0x438, 0x444, S31_FE_ADC_DIGITAL, 0x86c, 0x894,
-	};
-	u32 first[ARRAY_SIZE(offsets)];
+	u32 first[ARRAY_SIZE(s31_pwdet_fe_offsets)];
 	unsigned int pass, i;
 
 	/* The caller has checked the powered master endpoint before pass 0. */
 	for (pass = 0; pass < 2; pass++) {
-		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		for (i = 0; i < ARRAY_SIZE(first); i++) {
 			u32 word;
 
 			if (ktime_compare(ktime_get(), deadline) >= 0 ||
 			    !s31_worker_bias_time_check(p, 0, false))
 				return -EIO;
-			word = readl(p->b->fe + offsets[i]);
+			word = readl(p->b->fe + s31_pwdet_fe_offsets[i]);
 			if (!pass)
 				first[i] = word;
 			else if (first[i] != word)
 				return -EIO;
 		}
-		if (!s31_worker_master_check(p, expected, clocks, deadline))
+		if (!s31_worker_master_check(p, expected, clocks, deadline, 0, 0))
 			return -EIO;
 	}
 
@@ -3122,13 +3139,96 @@ static int s31_worker_pwdet_fe_inventory(struct s31_prepared_bench *p,
 	return S31_PHY_WORKER_MASTER_TERMINAL;
 }
 
+static void s31_worker_pwdet_fe_report(struct s31_prepared_bench *p,
+				       const char *phase, const u32 *words)
+{
+	dev_info(p->dev,
+		 "modem-worker partial PWDET/FE generation=%llu phase=%s fe808=%08x fe810=%08x fe814=%08x fe818=%08x fe408=%08x fe40c=%08x fe420=%08x fe438=%08x fe444=%08x fe448=%08x fe86c=%08x fe894=%08x\n",
+		 p->runtime->session.lease.live.generation, phase,
+		 words[0], words[1], words[2], words[3], words[4], words[5],
+		 words[6], words[7], words[8], words[9], words[10], words[11]);
+}
+
+static int s31_worker_pwdet_fe_partial(struct s31_prepared_bench *p,
+				       const u32 *expected, const u32 *clocks,
+				       u64 reserve)
+{
+	static const u32 baseline[] = {
+		0x00184008, 0x07072700, 0x004f1757, 0x000005a8, 0xc0000000, 0x00000003,
+		0, 0, 0x00000100, 0x16100003, 0x26240c02, 0,
+	};
+	static const struct {
+		enum s31_pwdet_fe_word word;
+		u32 mask;
+		u32 value;
+	} stores[] = {
+		{ S31_FE_810, U32_MAX, 0x0f0f0fff },
+		{ S31_FE_814, U32_MAX, 0x00ff0f64 },
+		{ S31_FE_808, 0x00000ff0, 0x00000500 },
+		{ S31_FE_818, U32_MAX, 0x0000aaaa },
+		{ S31_FE_808, 0x00700000, 0x00200000 },
+		{ S31_FE_894, BIT(20), BIT(20) },
+		{ S31_FE_408, BIT(25), BIT(25) },
+		{ S31_FE_408, BIT(26), BIT(26) },
+		{ S31_FE_444, BIT(8), 0 },
+		{ S31_FE_408, 0xff000000, 0xa0000000 },
+		{ S31_FE_40C, BIT(2), BIT(2) },
+		{ S31_FE_444, BIT(11), 0 },
+		{ S31_FE_86C, 0xff, 0x04 },
+	};
+	u32 words[ARRAY_SIZE(baseline)], pwdet[ARRAY_SIZE(baseline)];
+	ktime_t deadline;
+	unsigned int stage, pass, i;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (p->worker_master_stores != 2 || p->worker_pwdet_fe_stores ||
+	    !s31_worker_bias_time_check(p, reserve + S31_PWDET_FE_PARTIAL_MS, false))
+		return -EIO;
+	deadline = ktime_add_us(ktime_get(), S31_PWDET_FE_PARTIAL_MS * 1000);
+	memcpy(words, baseline, sizeof(words));
+
+	/* The master check precedes the first pass and follows each pass. */
+	for (stage = 0; stage <= ARRAY_SIZE(stores); stage++) {
+		for (pass = 0; pass < 2; pass++) {
+			for (i = 0; i < ARRAY_SIZE(words); i++) {
+				if (ktime_compare(ktime_get(), deadline) >= 0 ||
+				    !s31_worker_bias_time_check(p, reserve, false) ||
+				    readl(p->b->fe + s31_pwdet_fe_offsets[i]) != words[i])
+					return -EIO;
+			}
+			if (!s31_worker_master_check(p, expected, clocks, deadline, reserve,
+						     words[S31_FE_894]))
+				return -EIO;
+		}
+		if (stage == 5)
+			memcpy(pwdet, words, sizeof(pwdet));
+		if (stage == ARRAY_SIZE(stores))
+			break;
+
+		i = stores[stage].word;
+		words[i] = (words[i] & ~stores[stage].mask) | stores[stage].value;
+		if (ktime_compare(ktime_get(), deadline) >= 0 ||
+		    !s31_worker_bias_time_check(p, reserve, false))
+			return -EIO;
+		p->worker_pwdet_fe_stores++;
+		writel(words[i], p->b->fe + s31_pwdet_fe_offsets[i]);
+	}
+
+	s31_worker_pwdet_fe_report(p, "entry", baseline);
+	s31_worker_pwdet_fe_report(p, "pwdet", pwdet);
+	s31_worker_pwdet_fe_report(p, "partial-fe", words);
+	dev_info(p->dev, "S31_PWDET_FE_PARTIAL_RESET_REQUIRED generation=%llu stores=%u\n",
+		 p->runtime->session.lease.live.generation, p->worker_pwdet_fe_stores);
+	return S31_PHY_WORKER_MASTER_TERMINAL;
+}
+
 /*
  * The store count is a write-ahead terminal state. The independent root
  * owner retains the clock journal and mappings even on driver unbind.
  */
 static int s31_worker_master_terminal(struct s31_prepared_bench *p,
 				      const u32 *expected, const u32 *clocks,
-				      ktime_t deadline)
+				      ktime_t deadline, u64 reserve)
 {
 	void __iomem *conf = p->b->ana + 0x18;
 	u32 word;
@@ -3148,7 +3248,7 @@ static int s31_worker_master_terminal(struct s31_prepared_bench *p,
 		return -EIO;
 
 	for (i = 0; i < 2; i++) {
-		if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0) ||
+		if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0, 0) ||
 		    !s31_worker_adc_sample(p, 0x16100003) ||
 		    s31_worker_freq_check(p, 3, expected))
 			return -EIO;
@@ -3162,8 +3262,10 @@ static int s31_worker_master_terminal(struct s31_prepared_bench *p,
 		writel(i ? word | BIT(6) : (word & ~0x600) | 0x400, conf);
 	}
 
-	if (!s31_worker_master_check(p, expected, clocks, deadline))
+	if (!s31_worker_master_check(p, expected, clocks, deadline, 0, 0))
 		return -EIO;
+	if (p->worker_pwdet_fe_partial)
+		return s31_worker_pwdet_fe_partial(p, expected, clocks, reserve);
 	if (p->worker_pwdet_fe_inventory)
 		return s31_worker_pwdet_fe_inventory(p, expected, clocks, deadline);
 
@@ -3177,19 +3279,19 @@ static int s31_worker_adc_digital(struct s31_prepared_bench *p, const u32 *expec
 		S31_FE_ADC_BASE, 0x16100002, 0x16100003, 0x16100002, S31_FE_ADC_BASE,
 	};
 	ktime_t deadline = ktime_add_us(ktime_get(), S31_ADC_DIGITAL_PHASE_MS * 1000);
-	u64 margin = reserve + S31_ADC_DIGITAL_PHASE_MS;
+	u64 margin = reserve + s31_worker_adc_window_ms(p) - S31_ADC_DIGITAL_PHASE_MS;
 	unsigned int i;
 
 	if (expected[S31_ANA_OBS_CTRL0] & (0x0c << 16))
 		return -ENODATA;
-	if (!s31_worker_bias_time_check(p, reserve + S31_ADC_DIGITAL_MS, false))
+	if (!s31_worker_bias_time_check(p, reserve + s31_worker_adc_window_ms(p), false))
 		return -ENODATA;
 
 	for (i = 0; i < ARRAY_SIZE(words); i++) {
 		/* The restored RF-on context brackets both FE readbacks. */
-		if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, margin) ||
+		if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, margin, 0) ||
 		    !s31_worker_adc_sample(p, words[i]) ||
-		    !s31_worker_powered_reg4_check(p, expected, clocks, deadline, margin))
+		    !s31_worker_powered_reg4_check(p, expected, clocks, deadline, margin, 0))
 			goto fail;
 		if (i == ARRAY_SIZE(words) - 1)
 			break;
@@ -3198,9 +3300,11 @@ static int s31_worker_adc_digital(struct s31_prepared_bench *p, const u32 *expec
 		if (i == 2) {
 			deadline = ktime_add_us(ktime_get(), S31_ADC_DIGITAL_PHASE_MS * 1000);
 			if (p->worker_master_trial)
-				return s31_worker_master_terminal(p, expected, clocks, deadline);
+				return s31_worker_master_terminal(p, expected, clocks, deadline,
+							  reserve);
 			margin = reserve;
-			if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, margin))
+			if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline,
+							   margin, 0))
 				goto fail;
 		}
 		p->worker_adc_digital_pending = true;
@@ -3322,8 +3426,8 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 		if (!*observation) {
 			*powered_reg4 = expected[S31_ANA_OBS_CTRL0];
 			if (p->worker_adc_digital) {
-				int ret = s31_worker_adc_digital(p, expected, clocks,
-								 reserve - S31_ADC_DIGITAL_MS);
+				u64 adc_reserve = reserve - s31_worker_adc_window_ms(p);
+				int ret = s31_worker_adc_digital(p, expected, clocks, adc_reserve);
 
 				if (ret == S31_PHY_WORKER_MASTER_TERMINAL)
 					return ret;
@@ -4386,6 +4490,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_PARTIAL_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_INVENTORY_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_INVENTORY_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MASTER_TERMINAL_DT))
 		return -EINVAL;
@@ -5215,7 +5323,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->worker_sw_timing)
+		if (p->worker_pwdet_fe_partial)
+			dwell_ms = S31_RUNTIME_PWDET_FE_PARTIAL_DWELL_MS;
+		else if (p->worker_sw_timing)
 			dwell_ms = S31_RUNTIME_SW_TIMING_DWELL_MS;
 		else if (p->worker_pbus_group)
 			dwell_ms = S31_RUNTIME_PBUS_GROUP_DWELL_MS;
@@ -5718,6 +5828,9 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 	goto out;
 fault:
 	s31_runtime_latch(p);
+	if (p->worker_pwdet_fe_partial && p->worker_master_stores == 2)
+		dev_err(p->dev, "S31_PWDET_FE_PARTIAL_FAULT_RESET_REQUIRED attempted=%u\n",
+			p->worker_pwdet_fe_stores);
 	if (p->worker_master_stores)
 		dev_err(p->dev, "S31_MASTER_TERMINAL_FAULT_RESET_REQUIRED attempted=%u\n",
 			p->worker_master_stores);
@@ -5800,6 +5913,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_adc_digital = of_property_present(np, S31_RUNTIME_ADC_DIGITAL_DT);
 	p->worker_master_trial = of_property_present(np, S31_RUNTIME_MASTER_TERMINAL_DT);
 	p->worker_pwdet_fe_inventory = of_property_present(np, S31_RUNTIME_PWDET_FE_INVENTORY_DT);
+	p->worker_pwdet_fe_partial = of_property_present(np, S31_RUNTIME_PWDET_FE_PARTIAL_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
