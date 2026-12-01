@@ -68,6 +68,7 @@
 #define S31_RUNTIME_MASTER_TERMINAL_DT "esp,phy-master-terminal-trial"
 #define S31_RUNTIME_ANALOG_INVENTORY_DT "esp,phy-analog-inventory"
 #define S31_RUNTIME_TSENS_DAC_DT "esp,phy-tsens-dac-trial"
+#define S31_RUNTIME_RC_DT "esp,phy-rc-measure-trial"
 #define S31_RUNTIME_TSENS_MEASURE_DT "esp,phy-tsens-measure-trial"
 #define S31_RUNTIME_PWDET_FE_PARTIAL_DT "esp,phy-pwdet-fe-partial"
 #define S31_RUNTIME_PWDET_FE_INVENTORY_DT "esp,phy-pwdet-fe-inventory"
@@ -1085,6 +1086,7 @@ struct s31_prepared_bench {
 	bool worker_pwdet_fe_inventory, worker_pwdet_fe_partial;
 	bool worker_analog_inventory;
 	bool worker_tsens_dac;
+	bool worker_rc;
 	unsigned int worker_pwdet_fe_stores;
 	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
@@ -2361,6 +2363,7 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_ADC_DIGITAL_PHASE_MS	100
 /* Two full guarded read passes before the first store and after each store. */
 #define S31_PWDET_FE_PARTIAL_MS		400
+#define S31_RC_MEASURE_MS		1500
 #define S31_TSENS_MEASURE_MS		400
 #define S31_TSENS_SAMPLE_COUNT		8
 #define S31_TSENS_CLK_EN		BIT(30)
@@ -2511,6 +2514,8 @@ struct s31_rf_read_diag {
 	u32 actual;
 	bool sampled;
 	bool fresh;
+	bool (*live)(struct s31_prepared_bench *p, const void *context);
+	const void *context;
 	u64 reserve;
 	s64 pre_us;
 	s64 poll_us;
@@ -2545,6 +2550,7 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 {
 	void __iomem *ctrl = p->b->ana + master * 4;
 	unsigned int latch = master ? S31_ANA_OBS_CTRL1 : S31_ANA_OBS_CTRL0;
+	unsigned int sibling = master ? S31_ANA_OBS_CTRL0 : S31_ANA_OBS_CTRL1;
 	ktime_t start = 0, now, busy_deadline = deadline;
 	const char *fault;
 	u32 status = 0;
@@ -2563,7 +2569,9 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 	fault = s31_worker_rf_read_check(p, expected, clocks, power, false, !diag);
 	if (!fault) {
 		now = ktime_get();
-		if (fresh && !s31_worker_bias_time_check(p, diag->reserve, false))
+		if (diag && diag->live && !diag->live(p, diag->context))
+			fault = "pre-command-context";
+		else if (fresh && !s31_worker_bias_time_check(p, diag->reserve, false))
 			fault = "lease-reserve";
 		else if (ktime_compare(now, deadline) >= 0)
 			fault = diag ? "final-deadline" : "read-deadline";
@@ -2589,7 +2597,8 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 		if (fresh &&
 		    (readl(p->b->ana + S31_ANA_CONF1) != expected[S31_ANA_OBS_CFG] ||
 		     readl(p->b->ana + S31_ANA_CONF2) != expected[S31_ANA_OBS_ROUTE] ||
-		     readl(p->b->ana + 4) != expected[S31_ANA_OBS_CTRL1] ||
+		     readl(p->b->ana + (master ? 0 : 4)) != expected[sibling] ||
+		     (diag->live && !diag->live(p, diag->context)) ||
 		     !s31_worker_bias_time_check(p, diag->reserve, false))) {
 			fault = "command-context";
 			break;
@@ -2740,7 +2749,8 @@ unsafe:
 
 static unsigned int s31_worker_tsens_measure_ms(const struct s31_prepared_bench *p)
 {
-	return p->b->tsens ? S31_TSENS_MEASURE_MS : 0;
+	return (p->b->tsens ? S31_TSENS_MEASURE_MS : 0) +
+	       (p->worker_rc ? S31_RC_MEASURE_MS : 0);
 }
 
 static unsigned int s31_worker_adc_window_ms(const struct s31_prepared_bench *p)
@@ -3319,7 +3329,204 @@ static bool s31_tsens_state_matches(void __iomem *base, const struct s31_tsens_s
 	       readl(base + S31_TSENS_SAMPLE_RATE) == state->rate;
 }
 
-static int s31_worker_tsens_measure(struct s31_prepared_bench *p, const u32 *expected,
+struct s31_rc_trial {
+	struct s31_prepared_bench *p;
+	const struct s31_tsens_state *tsens;
+	const u32 *clocks;
+	u32 *expected;
+	ktime_t deadline;
+	u64 reserve;
+	unsigned int commands;
+};
+
+#define S31_RC_GATE_SLAVE	0x61
+#define S31_RC_CAL_SLAVE	0x6b
+#define S31_RC_GATE_SELECT	BIT(8)
+#define S31_RC_CAL_SELECT	BIT(3)
+#define S31_RC_ROUTE_MASK	(BIT(10) | BIT(5))
+#define S31_RC_TSENS_SELECT	BIT(11)
+#define S31_RC_WAIT_US		100
+
+static bool s31_worker_rc_live(struct s31_prepared_bench *p, const void *context)
+{
+	const struct s31_tsens_state *state = context;
+	u32 ctrl;
+
+	return p->worker_rc && p->worker_master_trial && p->worker_master_stores == 2 &&
+	       p->worker_pwdet_fe_stores == 13 && p->dev &&
+	       p->dev == READ_ONCE(s31_owner_dev) && cpu_online(0) && cpu_online(1) &&
+	       readl(p->b->lp_peri + S31_LP_TSENS_CTRL) == S31_TSENS_CLK_EN &&
+	       s31_tsens_state_matches(p->b->tsens, state, &ctrl);
+}
+
+static bool s31_worker_rc_check(const struct s31_rc_trial *rc)
+{
+	return s31_worker_rc_live(rc->p, rc->tsens) &&
+	       s31_worker_tsens_measure_check(rc->p, rc->expected, rc->clocks,
+					      rc->deadline, rc->reserve, S31_TSENS_CLK_EN) &&
+	       s31_worker_rc_live(rc->p, rc->tsens);
+}
+
+static int s31_worker_rc_conf(struct s31_rc_trial *rc, unsigned int index,
+			      u32 offset, u32 mask, u32 value)
+{
+	u32 old, next;
+
+	if (!s31_worker_rc_check(rc))
+		return -EIO;
+	old = readl(rc->p->b->ana + offset);
+	if (old != rc->expected[index])
+		return -EIO;
+	next = (old & ~mask) | value;
+	if (next != old) {
+		rc->expected[index] = next;
+		writel(next, rc->p->b->ana + offset);
+	}
+	return s31_worker_rc_check(rc) ? 0 : -EIO;
+}
+
+static int s31_worker_rc_command(struct s31_rc_trial *rc, u32 select, u32 command)
+{
+	struct s31_rf_read_diag diag = {
+		.fresh = true,
+		.reserve = rc->reserve,
+		.live = s31_worker_rc_live,
+		.context = rc->tsens,
+	};
+
+	if (s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RC_GATE_SELECT | S31_RC_CAL_SELECT | S31_RC_TSENS_SELECT,
+			       select) ||
+	    (rc->expected[S31_ANA_OBS_ROUTE] & S31_RC_ROUTE_MASK))
+		return -EIO;
+
+	rc->commands++;
+	if (s31_worker_rf_pwr_read(rc->p, rc->expected, rc->clocks, S31_RF_PWC_ON,
+				   command, 1, rc->deadline, &diag)) {
+		dev_err(rc->p->dev,
+			"modem-worker RC master=1 cmd=%08x before=%08x status=%08x sampled=%u stage=%s fault=%s poll_us=%lld\n",
+			command, diag.before, diag.actual, diag.sampled, diag.stage,
+			diag.fault, diag.poll_us);
+		return -EIO;
+	}
+
+	return s31_worker_rc_check(rc) ? 0 : -EIO;
+}
+
+static int s31_worker_rc_read(struct s31_rc_trial *rc, u8 slave, u8 reg, u8 *data)
+{
+	u32 select = slave == S31_RC_GATE_SLAVE ?
+		     S31_RC_CAL_SELECT | S31_RC_TSENS_SELECT :
+		     S31_RC_GATE_SELECT | S31_RC_TSENS_SELECT;
+	u32 command = (reg << 8) | slave;
+
+	/*
+	 * With no write between two reads of the same address, use a harmless
+	 * read of calibration reg17 to make stale command completion detectable.
+	 */
+	if ((rc->expected[S31_ANA_OBS_CTRL1] & ~S31_ANA_RESULT_DATA) == command &&
+	    (slave != S31_RC_CAL_SLAVE || reg == 17 ||
+	     s31_worker_rc_command(rc, select, (17 << 8) | slave)))
+		return -EIO;
+
+	if (s31_worker_rc_command(rc, select, command))
+		return -EIO;
+	*data = (rc->expected[S31_ANA_OBS_CTRL1] & S31_ANA_RESULT_DATA) >> 16;
+	return 0;
+}
+
+static int s31_worker_rc_update(struct s31_rc_trial *rc, u8 slave, u8 reg,
+				u8 mask, u8 value, u8 *result)
+{
+	u32 select = slave == S31_RC_GATE_SLAVE ?
+		     S31_RC_CAL_SELECT | S31_RC_TSENS_SELECT :
+		     S31_RC_GATE_SELECT | S31_RC_TSENS_SELECT;
+	u8 next;
+
+	if (s31_worker_rc_read(rc, slave, reg, result))
+		return -EIO;
+	next = (*result & ~mask) | value;
+	if (next == *result)
+		return 0;
+	if (s31_worker_rc_command(rc, select, S31_ANA_WR | (next << 16) | (reg << 8) | slave) ||
+	    s31_worker_rc_read(rc, slave, reg, result) || *result != next)
+		return -EIO;
+	return 0;
+}
+
+static void s31_worker_rc_params(u8 code, int *params)
+{
+	static const int divisors[] = { 36, 40, 22, 32 };
+	static const int limits[] = { 30, 20, 30, 20 };
+	int x = (code > 45 ? 50 : code) + 56;
+	unsigned int i;
+
+	params[0] = clamp(82 * x / 200 - 8, 2, 40);
+	params[1] = clamp(82 * x / 400 - 8, 2, 20);
+	for (i = 0; i < ARRAY_SIZE(divisors); i++)
+		params[i + 2] = clamp(820 * x / (104 * divisors[i]) - 8, 0, limits[i]);
+}
+
+static int s31_worker_rc_measure(struct s31_prepared_bench *p, u32 *expected,
+				 const u32 *clocks, u64 reserve,
+				 const struct s31_tsens_state *state)
+{
+	struct s31_rc_trial rc = {
+		.p = p, .tsens = state, .clocks = clocks, .expected = expected,
+		.reserve = reserve,
+	};
+	ktime_t start = ktime_get();
+	int params[6];
+	u8 result, raw, code, gate, cal;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	rc.deadline = ktime_add_us(start, S31_RC_MEASURE_MS * 1000);
+	if (!s31_worker_bias_time_check(p, reserve + S31_RC_MEASURE_MS, false) ||
+	    expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
+	    expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
+	    expected[S31_ANA_OBS_CTRL1] != S31_RF_SDM_READY)
+		goto fail;
+
+	/* Deselect TSENS before changing the route, then select one slave at a time. */
+	if (s31_worker_rc_conf(&rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RC_TSENS_SELECT, S31_RC_TSENS_SELECT) ||
+	    s31_worker_rc_conf(&rc, S31_ANA_OBS_ROUTE, S31_ANA_CONF2, S31_RC_ROUTE_MASK, 0) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 17, GENMASK(5, 4), 3 << 4, &result) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 15, GENMASK(7, 3), 1 << 3, &result) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 19, GENMASK(5, 2), 9 << 2, &result) ||
+	    s31_worker_rc_update(&rc, S31_RC_GATE_SLAVE, 8, BIT(2), BIT(2), &result) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 19, BIT(0), BIT(0), &result) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 19, BIT(1), 0, &result) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 19, BIT(1), BIT(1), &result))
+		goto fail;
+
+	usleep_range(S31_RC_WAIT_US, S31_RC_WAIT_US + 50);
+	if (s31_worker_rc_read(&rc, S31_RC_CAL_SLAVE, 20, &raw) ||
+	    s31_worker_rc_update(&rc, S31_RC_GATE_SLAVE, 8, BIT(2), 0, &gate) ||
+	    s31_worker_rc_update(&rc, S31_RC_CAL_SLAVE, 19, BIT(0), 0, &cal) ||
+	    s31_worker_rc_conf(&rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RC_GATE_SELECT | S31_RC_CAL_SELECT | S31_RC_TSENS_SELECT,
+			       S31_RC_GATE_SELECT | S31_RC_CAL_SELECT))
+		goto fail;
+
+	code = raw & GENMASK(5, 0);
+	s31_worker_rc_params(code, params);
+	dev_info(p->dev,
+		 "S31_RC_MEASURE_RESET_REQUIRED generation=%llu outcome=read-completed raw=%02x code=%u params=%d,%d,%d,%d,%d,%d gate_mask=04 gate=%02x cal_mask=01 cal=%02x commands=%u elapsed_us=%lld route=%08x selector=%08x ctrl0=%08x ctrl1=%08x\n",
+		 p->runtime->session.lease.live.generation, raw, code, params[0], params[1],
+		 params[2], params[3], params[4], params[5], gate, cal, rc.commands,
+		 ktime_us_delta(ktime_get(), start), expected[S31_ANA_OBS_ROUTE],
+		 expected[S31_ANA_OBS_CFG], expected[S31_ANA_OBS_CTRL0],
+		 expected[S31_ANA_OBS_CTRL1]);
+	return 0;
+
+fail:
+	dev_err(p->dev, "modem-worker RC refused commands=%u elapsed_us=%lld; external reset required\n",
+		rc.commands, ktime_us_delta(ktime_get(), start));
+	return -EIO;
+}
+
+static int s31_worker_tsens_measure(struct s31_prepared_bench *p, u32 *expected,
 				    const u32 *clocks, u64 reserve)
 {
 	static const u32 clock_steps[] = {
@@ -3334,39 +3541,40 @@ static int s31_worker_tsens_measure(struct s31_prepared_bench *p, const u32 *exp
 	u32 baseline, baseline_raw, clk_before, wake_before, int_before, before;
 	u32 raw_min = 0xff, raw_max = 0;
 	unsigned int i, changed = 0, qualified = 0, ready_high = 0;
-	bool ready_edge = false;
+	bool ready_edge = false, raw_active;
+	u64 rc_ms = p->worker_rc ? S31_RC_MEASURE_MS : 0;
 
 	lockdep_assert_held(&s31_icg_bench_lock);
-	if (!s31_worker_bias_time_check(p, reserve + S31_TSENS_MEASURE_MS, false))
+	if (!s31_worker_bias_time_check(p, reserve + rc_ms + S31_TSENS_MEASURE_MS, false))
 		return -EIO;
 	deadline = ktime_add_us(ktime_get(), S31_TSENS_MEASURE_MS * 1000);
 
 	/* The master terminal owner is already pinned before the first store. */
 	for (i = 1; i < ARRAY_SIZE(clock_steps); i++) {
 		if (!s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-						    reserve, clock_steps[i - 1]))
+						    reserve + rc_ms, clock_steps[i - 1]))
 			return -EIO;
 		writel(clock_steps[i], lp_clk);
 	}
 
 	if (!s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN))
+					    reserve + rc_ms, S31_TSENS_CLK_EN))
 		return -EIO;
 	clk_before = readl(base + S31_TSENS_CLK_CONF);
 	if (clk_before == U32_MAX ||
 	    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN) ||
+					    reserve + rc_ms, S31_TSENS_CLK_EN) ||
 	    readl(base + S31_TSENS_CLK_CONF) != clk_before ||
 	    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN))
+					    reserve + rc_ms, S31_TSENS_CLK_EN))
 		return -EIO;
 	state.clk = clk_before | S31_TSENS_REG_CLK_EN;
 	writel(state.clk, base + S31_TSENS_CLK_CONF);
 	if (!s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN) ||
+					    reserve + rc_ms, S31_TSENS_CLK_EN) ||
 	    readl(base + S31_TSENS_CLK_CONF) != state.clk ||
 	    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN))
+					    reserve + rc_ms, S31_TSENS_CLK_EN))
 		return -EIO;
 
 	baseline = readl(base);
@@ -3380,20 +3588,20 @@ static int s31_worker_tsens_measure(struct s31_prepared_bench *p, const u32 *exp
 	    wake_before == U32_MAX || state.wake & S31_TSENS_WAKE_EN ||
 	    state.int_ena == U32_MAX || state.rate == U32_MAX ||
 	    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN) ||
+					    reserve + rc_ms, S31_TSENS_CLK_EN) ||
 	    !s31_tsens_state_matches(base, &state, &before) ||
 	    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-					    reserve, S31_TSENS_CLK_EN))
+					    reserve + rc_ms, S31_TSENS_CLK_EN))
 		return -EIO;
 
 	if (state.int_ena & S31_TSENS_INT_ENA_BIT) {
 		state.int_ena &= ~S31_TSENS_INT_ENA_BIT;
 		writel(state.int_ena, base + S31_TSENS_INT_ENA);
 		if (!s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-						    reserve, S31_TSENS_CLK_EN) ||
+						    reserve + rc_ms, S31_TSENS_CLK_EN) ||
 		    !s31_tsens_state_matches(base, &state, &before) ||
 		    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-						    reserve, S31_TSENS_CLK_EN))
+						    reserve + rc_ms, S31_TSENS_CLK_EN))
 			return -EIO;
 	}
 
@@ -3410,10 +3618,10 @@ static int s31_worker_tsens_measure(struct s31_prepared_bench *p, const u32 *exp
 		if (i)
 			usleep_range(1000, 1100);
 		if (!s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-						    reserve, S31_TSENS_CLK_EN) ||
+						    reserve + rc_ms, S31_TSENS_CLK_EN) ||
 		    !s31_tsens_state_matches(base, &state, &samples[i]) ||
 		    !s31_worker_tsens_measure_check(p, expected, clocks, deadline,
-						    reserve, S31_TSENS_CLK_EN))
+						    reserve + rc_ms, S31_TSENS_CLK_EN))
 			return -EIO;
 
 		raw = samples[i] & S31_TSENS_RAW;
@@ -3432,18 +3640,24 @@ static int s31_worker_tsens_measure(struct s31_prepared_bench *p, const u32 *exp
 	}
 
 	elapsed = ktime_us_delta(ktime_get(), start);
+	raw_active = qualified >= 2 && raw_min && raw_max != 0xff;
 	dev_info(p->dev,
 		 "modem-worker TSENS reset CTRL=%08x CLK_CONF=%08x->%08x WAKEUP_CTRL=%08x INT_ENA=%08x sample_rate=%u\n",
 		 baseline, clk_before, state.clk, wake_before, int_before, state.rate);
 	dev_info(p->dev,
 		 "S31_TSENS_CONTINUOUS_RESET_REQUIRED generation=%llu outcome=%s count=%u baseline_raw=%02x min=%02x max=%02x changed=%u qualified=%u ready_high=%u ready_edge=%u elapsed_us=%lld ctrl=%08x clk=%08x wake=%08x int_ena=%08x rate=%u samples=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
 		 p->runtime->session.lease.live.generation,
-		 qualified >= 2 && raw_min && raw_max != 0xff ? "raw-active" : "inconclusive",
+		 raw_active ? "raw-active" : "inconclusive",
 		 (unsigned int)ARRAY_SIZE(samples), baseline_raw, raw_min, raw_max,
 		 changed, qualified, ready_high, (unsigned int)ready_edge,
 		 elapsed, state.ctrl, state.clk, state.wake, state.int_ena,
 		 state.rate, samples[0], samples[1], samples[2], samples[3], samples[4],
 		 samples[5], samples[6], samples[7]);
+	if (p->worker_rc) {
+		if (!raw_active)
+			return -EIO;
+		return s31_worker_rc_measure(p, expected, clocks, reserve, &state);
+	}
 	return 0;
 }
 
@@ -4905,6 +5119,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_RC_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_TSENS_MEASURE_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_TSENS_MEASURE_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_TSENS_DAC_DT))
 		return -EINVAL;
@@ -5750,7 +5968,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->b->tsens)
+		if (p->worker_rc)
+			dwell_ms = S31_RUNTIME_RC_DWELL_MS;
+		else if (p->b->tsens)
 			dwell_ms = S31_RUNTIME_TSENS_MEASURE_DWELL_MS;
 		else if (p->worker_tsens_dac)
 			dwell_ms = S31_RUNTIME_TSENS_DAC_DWELL_MS;
@@ -6346,6 +6566,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_pwdet_fe_inventory = of_property_present(np, S31_RUNTIME_PWDET_FE_INVENTORY_DT);
 	p->worker_pwdet_fe_partial = of_property_present(np, S31_RUNTIME_PWDET_FE_PARTIAL_DT);
 	p->worker_tsens_dac = of_property_present(np, S31_RUNTIME_TSENS_DAC_DT);
+	p->worker_rc = of_property_present(np, S31_RUNTIME_RC_DT);
 	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
