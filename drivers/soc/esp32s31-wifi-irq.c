@@ -70,6 +70,7 @@
 #define S31_RUNTIME_TSENS_DAC_DT "esp,phy-tsens-dac-trial"
 #define S31_RUNTIME_RFPLL_DT "esp,phy-rfpll-chgp-trial"
 #define S31_RUNTIME_RFPLL_FREQ_DT "esp,phy-rfpll-freq-trial"
+#define S31_RUNTIME_RFPLL_CAP_DT "esp,phy-rfpll-cap-transfer-trial"
 #define S31_RUNTIME_FILTER_DT "esp,phy-filter-program-trial"
 #define S31_RUNTIME_RC_DT "esp,phy-rc-measure-trial"
 #define S31_RUNTIME_TSENS_MEASURE_DT "esp,phy-tsens-measure-trial"
@@ -1103,6 +1104,7 @@ struct s31_prepared_bench {
 	bool worker_filter;
 	bool worker_rfpll;
 	bool worker_rfpll_freq;
+	bool worker_rfpll_cap;
 	enum s31_freq_ana_state freq_ana_state;
 	u32 freq_ana_observed;
 	u32 freq_ana_verified;
@@ -3679,6 +3681,8 @@ static int s31_worker_rfpll_store(struct s31_rc_trial *rc, u8 reg, u8 value, u8 
 #define S31_SDM_SLAVE		0x63
 #define S31_SDM_SELECT		BIT(4)
 #define S31_FREQ_CAL_DONE	BIT(1)
+#define S31_RFPLL_CAP_HIGH_IN	BIT(2)
+#define S31_RFPLL_CAP_HIGH_OUT	BIT(6)
 #define S31_FREQ_CHANNEL	6
 #define S31_FREQ_MHZ		2437
 #define S31_FREQ_WORD		0x189dddd
@@ -3790,6 +3794,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	u8 status[S31_RFPLL_STATUS_POLLS] = {};
 	u8 sdm[ARRAY_SIZE(sdm_bytes)] = {};
 	u8 baseline = 0, cap5 = 0, cap7 = 0, cap12 = 0;
+	u32 cap_code = 0;
 	unsigned int i, polls = 0, sdm_reads = 0, cap_reads = 0;
 	bool entered = false, programmed = false, done = false, edge = false, saw_low;
 	const char *stage = "chgp-endpoint";
@@ -3904,6 +3909,16 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	if (s31_worker_freq_read(rc, S31_RFPLL_SLAVE, 12, &cap12))
 		goto report;
 	cap_reads++;
+	if (p->worker_rfpll_cap) {
+		u8 high = cap7 & S31_RFPLL_CAP_HIGH_IN ? S31_RFPLL_CAP_HIGH_OUT : 0;
+
+		stage = "cap-transfer";
+		p->freq_ana_phase = stage;
+		cap_code = cap5 | (high ? BIT(8) : 0);
+		if (s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 1, 0xff, cap5) ||
+		    s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 2, S31_RFPLL_CAP_HIGH_OUT, high))
+			goto report;
+	}
 	stage = "restore";
 	p->freq_ana_phase = stage;
 	outcome = edge ? "done-edge" : "done-observed";
@@ -3933,6 +3948,10 @@ report:
 		 (int)ARRAY_SIZE(sdm), sdm, cap_reads, cap5, cap7, cap12, rc->commands,
 		 expected[S31_ANA_OBS_ROUTE], expected[S31_ANA_OBS_CFG],
 		 p->freq_ana_observed, p->freq_ana_verified);
+	if (!ret && p->worker_rfpll_cap)
+		dev_info(p->dev,
+			 "S31_RFPLL_CAP_TRANSFER_RESET_REQUIRED generation=%llu code=%03x done_edge=%u\n",
+			 p->runtime->session.lease.live.generation, cap_code, edge);
 	return ret;
 }
 
@@ -4204,7 +4223,7 @@ static int s31_worker_tsens_measure(struct s31_prepared_bench *p, u32 *expected,
 	u32 baseline, baseline_raw, clk_before, wake_before, int_before, before;
 	u32 raw_min = 0xff, raw_max = 0;
 	unsigned int i, changed = 0, qualified = 0, ready_high = 0;
-	bool ready_edge = false, raw_active;
+	bool ready_edge = false, raw_active, baseline_only;
 	u64 rc_ms = s31_worker_rc_chain_ms(p);
 
 	lockdep_assert_held(&s31_icg_bench_lock);
@@ -4304,20 +4323,23 @@ static int s31_worker_tsens_measure(struct s31_prepared_bench *p, u32 *expected,
 
 	elapsed = ktime_us_delta(ktime_get(), start);
 	raw_active = qualified >= 2 && raw_min && raw_max != 0xff;
+	/* The capacitor trial consumes no temperature value. */
+	baseline_only = p->worker_rfpll_cap && baseline_raw == 0x80 &&
+			raw_min == 0x80 && raw_max == 0x80;
 	dev_info(p->dev,
 		 "modem-worker TSENS reset CTRL=%08x CLK_CONF=%08x->%08x WAKEUP_CTRL=%08x INT_ENA=%08x sample_rate=%u\n",
 		 baseline, clk_before, state.clk, wake_before, int_before, state.rate);
 	dev_info(p->dev,
 		 "S31_TSENS_CONTINUOUS_RESET_REQUIRED generation=%llu outcome=%s count=%u baseline_raw=%02x min=%02x max=%02x changed=%u qualified=%u ready_high=%u ready_edge=%u elapsed_us=%lld ctrl=%08x clk=%08x wake=%08x int_ena=%08x rate=%u samples=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
 		 p->runtime->session.lease.live.generation,
-		 raw_active ? "raw-active" : "inconclusive",
+		 raw_active ? "raw-active" : baseline_only ? "baseline-only" : "inconclusive",
 		 (unsigned int)ARRAY_SIZE(samples), baseline_raw, raw_min, raw_max,
 		 changed, qualified, ready_high, (unsigned int)ready_edge,
 		 elapsed, state.ctrl, state.clk, state.wake, state.int_ena,
 		 state.rate, samples[0], samples[1], samples[2], samples[3], samples[4],
 		 samples[5], samples[6], samples[7]);
 	if (p->worker_rc) {
-		if (!raw_active)
+		if (!raw_active && !baseline_only)
 			return -EIO;
 		return s31_worker_rc_measure(p, expected, clocks, reserve, &state);
 	}
@@ -5781,6 +5803,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
+
+	if (of_property_present(dev->of_node, S31_RUNTIME_RFPLL_CAP_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_RFPLL_FREQ_DT))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_RFPLL_FREQ_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_RFPLL_DT))
@@ -7255,6 +7281,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rc = of_property_present(np, S31_RUNTIME_RC_DT);
 	p->worker_rfpll = of_property_present(np, S31_RUNTIME_RFPLL_DT);
 	p->worker_rfpll_freq = of_property_present(np, S31_RUNTIME_RFPLL_FREQ_DT);
+	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
 	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
