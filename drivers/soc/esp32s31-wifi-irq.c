@@ -64,6 +64,7 @@
 #define S31_RUNTIME_PBUS_INVERSE_DT "esp,phy-pbus-inverse"
 #define S31_RUNTIME_PBUS_GROUP_DT "esp,phy-pbus-group"
 #define S31_RUNTIME_BBPLL_REG4_DT "esp,phy-bbpll-reg4-observe"
+#define S31_RUNTIME_MASTER_TERMINAL_DT "esp,phy-master-terminal-trial"
 #define S31_RUNTIME_ADC_DIGITAL_DT "esp,phy-adc-digital-trial"
 #define S31_RUNTIME_POWERED_REG4_DT "esp,phy-bbpll-reg4-powered-observe"
 #define S31_RUNTIME_SW_TIMING_DT "esp,phy-regi2c-sw-timing"
@@ -1071,6 +1072,8 @@ struct s31_prepared_bench {
 	bool worker_bbpll_reg4;
 	bool worker_powered_reg4, worker_powered_reg4_pending;
 	bool worker_adc_digital, worker_adc_digital_pending;
+	bool worker_master_trial;
+	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
 	u32 worker_bb80;
 	u32 worker_clock_saved[5];
@@ -1782,7 +1785,7 @@ static int s31_runtime_clock_quiet(void *ctx)
 	       !p->worker_bb80_attempted && !p->worker_bias_bit1_attempted &&
 	       !p->worker_bias_m0_store_pending && !p->worker_pbus_pending &&
 	       !p->worker_sw_timing_pending && !p->worker_powered_reg4_pending &&
-	       !p->worker_adc_digital_pending &&
+	       !p->worker_adc_digital_pending && !p->worker_master_stores &&
 	       p->b->granted &&
 	       p->journal.attempted == p->journal.verified &&
 	       s31_runtime_clock_check(&p->journal);
@@ -2186,8 +2189,9 @@ static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb,
 	 * The double sample above must still match in every bit.
 	 */
 	if (p->worker_rf_pwr && p->worker_rf_status_active && ana_expected &&
-	    expected[3] == 0x2100e408 && clock[3] == 0x2900e408)
-		expected[3] = 0x2900e408;
+	    expected[3] == 0x2100e408 &&
+	    (clock[3] == 0x2900e408 || p->worker_master_stores == 2))
+		expected[3] = p->worker_master_stores == 2 ? 0x2900e448 : 0x2900e408;
 	if (memcmp(clock, expected, sizeof(clock))) {
 		if (ana_expected && !(p->worker_pbus_group && p->worker_pbus_pending))
 			dev_err(p->dev, "modem-worker bias clock drift fe400=%08x/%08x fe800=%08x/%08x pmu1c=%08x/%08x ana18=%08x/%08x pmu208=%08x/%08x\n",
@@ -2972,15 +2976,16 @@ static bool s31_worker_powered_reg4_check(struct s31_prepared_bench *p,
 					  ktime_t deadline, u64 reserve)
 {
 	const struct s31_pbus_state *restored = &s31_pbus_group_states[0];
+	u32 master = p->worker_master_stores == 2 ? 0x2900e448 : 0x2900e408;
 
 	return s31_worker_pbus_context(p, clocks) &&
 	       s31_worker_bias_time_check(p, reserve, false) &&
 	       ktime_compare(ktime_get(), deadline) < 0 &&
 	       s31_worker_pbus_sample(p, restored, restored->status, NULL) &&
 	       s31_worker_pbus_context(p, clocks) &&
-	       readl(p->b->ana + 0x18) == 0x2900e408 &&
+	       readl(p->b->ana + 0x18) == master &&
 	       !s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false) &&
-	       readl(p->b->ana + 0x18) == 0x2900e408 &&
+	       readl(p->b->ana + 0x18) == master &&
 	       s31_worker_pbus_context(p, clocks) &&
 	       s31_worker_bias_time_check(p, reserve, false) &&
 	       ktime_compare(ktime_get(), deadline) < 0;
@@ -3066,6 +3071,56 @@ static bool s31_worker_adc_sample(struct s31_prepared_bench *p, u32 word)
 	return first == word && second == word;
 }
 
+/*
+ * The store count is a write-ahead terminal state. The independent root
+ * owner retains the clock journal and mappings even on driver unbind.
+ */
+static int s31_worker_master_terminal(struct s31_prepared_bench *p,
+				      const u32 *expected, const u32 *clocks,
+				      ktime_t deadline)
+{
+	void __iomem *conf = p->b->ana + 0x18;
+	u32 word;
+	unsigned int i;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!p->worker_master_trial || p->worker_master_stores ||
+	    !p->worker_adc_digital_pending || !p->worker_powered_reg4_pending ||
+	    !p->worker_rf_status_active || p->worker_pbus_pending ||
+	    p->worker_sw_timing_pending || p->bbpll_route_attempted ||
+	    p->worker_freq_stage != 3 || p->worker_fe_stage != 2 ||
+	    expected[S31_ANA_OBS_CTRL0] != 0x00630466 ||
+	    expected[S31_ANA_OBS_CTRL1] != S31_RF_SDM_READY ||
+	    expected[S31_ANA_OBS_SW0] != 0x42 ||
+	    expected[S31_ANA_OBS_SW1] != 0x42 ||
+	    expected[S31_ANA_OBS_ARB] != 0x42)
+		return -EIO;
+
+	for (i = 0; i < 2; i++) {
+		if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0) ||
+		    !s31_worker_adc_sample(p, 0x16100003) ||
+		    s31_worker_freq_check(p, 3, expected))
+			return -EIO;
+		word = readl(conf);
+		if (word != 0x2900e408 ||
+		    ktime_compare(ktime_get(), deadline) >= 0 ||
+		    !s31_worker_bias_time_check(p, 0, false))
+			return -EIO;
+
+		p->worker_master_stores = i + 1;
+		writel(i ? word | BIT(6) : (word & ~0x600) | 0x400, conf);
+	}
+
+	if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, 0) ||
+	    !s31_worker_adc_sample(p, 0x16100003) ||
+	    s31_worker_freq_check(p, 3, expected) ||
+	    ktime_compare(ktime_get(), deadline) >= 0 ||
+	    !s31_worker_bias_time_check(p, 0, false))
+		return -EIO;
+
+	return S31_PHY_WORKER_MASTER_TERMINAL;
+}
+
 static int s31_worker_adc_digital(struct s31_prepared_bench *p, const u32 *expected,
 				  const u32 *clocks, u64 reserve)
 {
@@ -3090,9 +3145,11 @@ static int s31_worker_adc_digital(struct s31_prepared_bench *p, const u32 *expec
 		if (i == ARRAY_SIZE(words) - 1)
 			break;
 
-		/* Verify the forward endpoint before starting the inverse clock. */
+		/* Allocate the second phase only after verifying the forward endpoint. */
 		if (i == 2) {
 			deadline = ktime_add_us(ktime_get(), S31_ADC_DIGITAL_PHASE_MS * 1000);
+			if (p->worker_master_trial)
+				return s31_worker_master_terminal(p, expected, clocks, deadline);
 			margin = reserve;
 			if (!s31_worker_powered_reg4_check(p, expected, clocks, deadline, margin))
 				goto fail;
@@ -3215,10 +3272,15 @@ static int s31_worker_rf_pwr_probe(struct s31_prepared_bench *p, u32 *expected,
 			goto fail;
 		if (!*observation) {
 			*powered_reg4 = expected[S31_ANA_OBS_CTRL0];
-			if (p->worker_adc_digital &&
-			    s31_worker_adc_digital(p, expected, clocks,
-						   reserve - S31_ADC_DIGITAL_MS) == -EIO)
-				goto fail;
+			if (p->worker_adc_digital) {
+				int ret = s31_worker_adc_digital(p, expected, clocks,
+								 reserve - S31_ADC_DIGITAL_MS);
+
+				if (ret == S31_PHY_WORKER_MASTER_TERMINAL)
+					return ret;
+				if (ret == -EIO)
+					goto fail;
+			}
 		}
 		deadline = ktime_add_us(deadline, ktime_us_delta(ktime_get(), start));
 		if (!s31_worker_pbus_live(p, clocks, deadline))
@@ -3547,12 +3609,18 @@ static int s31_worker_bias_run(struct s31_prepared_bench *p, unsigned int cmd)
 		}
 
 		/* The next command is the first inverse, after both double reads. */
-		if (rf_pwr && i == 14 &&
-		    (!s31_worker_bias_time(p, poll_ms + s31_worker_rf_window_ms(p)) ||
-		     s31_worker_rf_pwr_probe(p, expected, rf_clocks, &sdm, &observation,
-					     &powered_reg4, poll_ms))) {
-			dev_err(p->dev, "modem-worker rf-pwr midpoint verification failed\n");
-			return -EIO;
+		if (rf_pwr && i == 14) {
+			int ret = -EIO;
+
+			if (s31_worker_bias_time(p, poll_ms + s31_worker_rf_window_ms(p)))
+				ret = s31_worker_rf_pwr_probe(p, expected, rf_clocks, &sdm,
+							      &observation, &powered_reg4, poll_ms);
+			if (ret == S31_PHY_WORKER_MASTER_TERMINAL)
+				return ret;
+			if (ret) {
+				dev_err(p->dev, "modem-worker rf-pwr midpoint verification failed\n");
+				return -EIO;
+			}
 		}
 
 		if (command == S31_ANA_BBPLL_STATUS) {
@@ -3715,7 +3783,7 @@ static void s31_runtime_expiry_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&s31_icg_bench_lock);
-	if (r->closed || s31_icg_bench_fault)
+	if (r->closed || s31_icg_bench_fault || p->worker_master_stores)
 		goto out;
 	if (p->worker_bias_bit1_attempted || p->worker_bias_m0_store_pending ||
 	    p->worker_pbus_pending || p->worker_sw_timing_pending ||
@@ -4269,6 +4337,11 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MASTER_TERMINAL_DT) &&
+	    (claims == dev ||
+	     !of_property_present(dev->of_node, S31_RUNTIME_ADC_DIGITAL_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_ADC_DIGITAL_DT) &&
 	    (!of_property_present(dev->of_node, S31_RUNTIME_POWERED_REG4_DT) ||
 	     IS_ENABLED(CONFIG_DEVMEM) || IS_ENABLED(CONFIG_IIO) ||
@@ -4809,8 +4882,9 @@ static void s31_owner_detach(struct platform_device *pdev)
 	mutex_lock(&s31_icg_bench_lock);
 	p = dev_get_drvdata(claims);
 	s31_worker_backend = NULL;
-	if (p && (p->worker_pbus_pending || p->worker_sw_timing_pending ||
-		  p->worker_powered_reg4_pending || p->worker_adc_digital_pending)) {
+	if (p && (p->worker_master_stores || p->worker_pbus_pending ||
+		  p->worker_sw_timing_pending || p->worker_powered_reg4_pending ||
+		  p->worker_adc_digital_pending)) {
 		s31_runtime_latch(p);
 	} else if (p && p->runtime) {
 		if (s31_runtime_detach(p->runtime))
@@ -4850,7 +4924,7 @@ static void s31_owner_detach(struct platform_device *pdev)
 
 static bool s31_owner_disposable(struct s31_prepared_bench *p)
 {
-	if (p->runtime && p->runtime->closed)
+	if (p->worker_master_stores || (p->runtime && p->runtime->closed))
 		return false;
 	return s31_prepared_session_disposable(p->runtime ? &p->runtime->session : &p->session,
 					       &p->journal, p->b->granted);
@@ -5084,7 +5158,8 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	int ret = -ENODEV;
 
 	lockdep_assert_held(&s31_icg_bench_lock);
-	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed) {
+	if (system_state == SYSTEM_RUNNING && p && p->runtime && !p->runtime->closed &&
+	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
 		if (p->worker_sw_timing)
@@ -5570,6 +5645,13 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		if (*seen)
 			break;
 		ret = s31_worker_bias_run(p, cmd);
+		if (ret == S31_PHY_WORKER_MASTER_TERMINAL) {
+			s31_cal_fault(&r->session.lease);
+			s31_icg_bench_fault = true;
+			dev_info(p->dev, "S31_MASTER_TERMINAL_RESET_REQUIRED generation=%llu stores=2 ana18=2900e448\n",
+				 w->generation);
+			break;
+		}
 		if (ret == -EIO)
 			goto fault;
 		if (!ret || (vendor && p->worker_rf_pwr &&
@@ -5583,6 +5665,9 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 	goto out;
 fault:
 	s31_runtime_latch(p);
+	if (p->worker_master_stores)
+		dev_err(p->dev, "S31_MASTER_TERMINAL_FAULT_RESET_REQUIRED attempted=%u\n",
+			p->worker_master_stores);
 out:
 	mutex_unlock(&s31_icg_bench_lock);
 	if (!ret && (cmd == S31_PHY_WORKER_READ_BB || cmd == S31_PHY_WORKER_READ_FE ||
@@ -5660,6 +5745,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_bbpll_reg4 = of_property_present(np, S31_RUNTIME_BBPLL_REG4_DT);
 	p->worker_powered_reg4 = of_property_present(np, S31_RUNTIME_POWERED_REG4_DT);
 	p->worker_adc_digital = of_property_present(np, S31_RUNTIME_ADC_DIGITAL_DT);
+	p->worker_master_trial = of_property_present(np, S31_RUNTIME_MASTER_TERMINAL_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);

@@ -41,5 +41,7 @@
 #define S31_PHY_WORKER_BIAS_VENDOR	_IO(0xb7, 19)
 /* Positive BIAS_VENDOR result only under esp,phy-rf-pwr. */
 #define S31_PHY_WORKER_RF_PWR_READY	1
+/* Terminal BIAS_VENDOR result. External reset is required. */
+#define S31_PHY_WORKER_MASTER_TERMINAL	2
 
 #endif
