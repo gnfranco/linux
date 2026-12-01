@@ -1055,6 +1055,15 @@ static bool s31_icg_lp_reg(struct device *dev, unsigned int reg)
 	return reg == 0x20;
 }
 
+enum s31_freq_ana_state {
+	S31_FREQ_ANA_STRICT,
+	S31_FREQ_ANA_ARMED,
+	S31_FREQ_ANA_POST_WRITE,
+	S31_FREQ_ANA_PROVISIONAL,
+	S31_FREQ_ANA_VERIFIED,
+	S31_FREQ_ANA_FAULT,
+};
+
 struct s31_prepared_bench {
 	struct s31_icg_bench backend;
 	struct s31_prepared_journal journal;
@@ -1093,6 +1102,12 @@ struct s31_prepared_bench {
 	bool worker_filter;
 	bool worker_rfpll;
 	bool worker_rfpll_freq;
+	enum s31_freq_ana_state freq_ana_state;
+	u32 freq_ana_observed;
+	u32 freq_ana_verified;
+	u32 freq_ana_command;
+	const char *freq_ana_phase;
+	const char *freq_ana_boundary;
 	unsigned int worker_pwdet_fe_stores;
 	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
@@ -2151,6 +2166,40 @@ static int s31_worker_rf_restore(struct s31_prepared_bench *p)
 	return 0;
 }
 
+#define S31_FREQ_ANA_HIGH	0x2900e448
+#define S31_FREQ_ANA_LOW	0x2100e448
+#define S31_FREQ_CLEAR_BEFORE	0x00280062
+#define S31_FREQ_CLEAR_WRITE	0x01080062
+#define S31_FREQ_CLEAR_READ	0x00000062
+
+static u32 s31_worker_freq_ana_expected(const struct s31_prepared_bench *p)
+{
+	if (p->freq_ana_state == S31_FREQ_ANA_PROVISIONAL)
+		return p->freq_ana_observed;
+	return p->freq_ana_verified;
+}
+
+static bool s31_worker_freq_ana_match(struct s31_prepared_bench *p, u32 word,
+				      const char *fault)
+{
+	u32 expected = s31_worker_freq_ana_expected(p);
+
+	if (p->freq_ana_state == S31_FREQ_ANA_FAULT)
+		return false;
+	if (!fault && word == expected)
+		return true;
+	if (!fault)
+		fault = expected == S31_FREQ_ANA_LOW && word == S31_FREQ_ANA_HIGH ?
+			"bit27-reasserted" : "ana18-drift";
+	dev_err(p->dev,
+		"modem-worker RFPLL ANA phase=%s boundary=%s cmd=%08x fault=%s observed=%08x expected=%08x verified=%08x\n",
+		p->freq_ana_phase, p->freq_ana_boundary, p->freq_ana_command, fault,
+		word, expected, p->freq_ana_verified);
+	p->freq_ana_observed = word;
+	p->freq_ana_state = S31_FREQ_ANA_FAULT;
+	return false;
+}
+
 /* Known FE/PMU/analog windows only. The undocumented BB write
  * target 0x20107c80 remains unclaimed and untouched.
  * No clock opening or BBPLL mode write is admitted here.
@@ -2180,6 +2229,11 @@ static int s31_worker_clock_sample(struct s31_prepared_bench *p, u32 *sample,
 	second[2] = readl(p->b->pmu + 0x1c);
 	second[3] = readl(p->b->ana + 0x18);
 	second[4] = readl(p->b->pmu + 0x208);
+	if (p->freq_ana_phase &&
+	    (sample[3] == U32_MAX || sample[3] != second[3])) {
+		s31_worker_freq_ana_match(p, second[3], "ana18-unstable");
+		return -EIO;
+	}
 	for (i = 0; i < ARRAY_SIZE(second); i++)
 		if (sample[i] == U32_MAX || sample[i] != second[i])
 			return -EIO;
@@ -2213,6 +2267,17 @@ static int s31_worker_fe_clock_check(struct s31_prepared_bench *p, u32 *bb,
 	    expected[3] == 0x2100e408 &&
 	    (clock[3] == 0x2900e408 || p->worker_master_stores == 2))
 		expected[3] = p->worker_master_stores == 2 ? 0x2900e448 : 0x2900e408;
+	if (p->freq_ana_phase) {
+		/* Only the stable clock sample after the fresh write echo may nominate a word. */
+		if (p->freq_ana_state == S31_FREQ_ANA_POST_WRITE &&
+		    (clock[3] == S31_FREQ_ANA_HIGH || clock[3] == S31_FREQ_ANA_LOW)) {
+			p->freq_ana_observed = clock[3];
+			p->freq_ana_state = S31_FREQ_ANA_PROVISIONAL;
+		}
+		if (!s31_worker_freq_ana_match(p, clock[3], NULL))
+			return -EIO;
+		expected[3] = s31_worker_freq_ana_expected(p);
+	}
 	if (memcmp(clock, expected, sizeof(clock))) {
 		if (ana_expected && !(p->worker_pbus_group && p->worker_pbus_pending))
 			dev_err(p->dev, "modem-worker bias clock drift fe400=%08x/%08x fe800=%08x/%08x pmu1c=%08x/%08x ana18=%08x/%08x pmu208=%08x/%08x\n",
@@ -2524,6 +2589,7 @@ struct s31_rf_read_diag {
 	u32 actual;
 	bool sampled;
 	bool fresh;
+	bool freq_clear;
 	bool (*live)(struct s31_prepared_bench *p, const void *context);
 	const void *context;
 	u64 reserve;
@@ -2599,6 +2665,26 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 		start = ktime_get();
 		busy_deadline = ktime_add_us(start, S31_BIAS_POLL_US);
 	}
+	if (diag && diag->freq_clear) {
+		if (master != 1 || command != S31_FREQ_CLEAR_WRITE ||
+		    p->freq_ana_state != S31_FREQ_ANA_STRICT ||
+		    diag->before != S31_FREQ_CLEAR_BEFORE ||
+		    expected[S31_ANA_OBS_CFG] != 0xffdf ||
+		    expected[S31_ANA_OBS_ROUTE] != 0x2004 ||
+		    readl(ctrl) != S31_FREQ_CLEAR_BEFORE ||
+		    readl(p->b->ana) != expected[sibling] ||
+		    readl(p->b->ana + S31_ANA_CONF1) != 0xffdf ||
+		    readl(p->b->ana + S31_ANA_CONF2) != 0x2004 ||
+		    !s31_worker_freq_ana_match(p, readl(p->b->ana + 0x18), NULL) ||
+		    !diag->live(p, diag->context) ||
+		    !s31_worker_bias_time_check(p, diag->reserve, false) ||
+		    !ktime_before(ktime_get(), busy_deadline) ||
+		    !ktime_before(ktime_get(), deadline)) {
+			fault = "ana18-arm-context";
+			goto fail;
+		}
+		p->freq_ana_state = S31_FREQ_ANA_ARMED;
+	}
 	writel(command, ctrl);
 	for (;;) {
 		fault = s31_worker_rf_read_check(p, expected, clocks, power, true, !diag);
@@ -2657,7 +2743,14 @@ static int s31_worker_rf_pwr_read(struct s31_prepared_bench *p, u32 *expected,
 		fault = "stale-latch";
 	} else {
 		expected[latch] = status;
+		if (p->freq_ana_phase)
+			p->freq_ana_boundary = "postcheck";
+		if (diag && diag->freq_clear)
+			p->freq_ana_state = S31_FREQ_ANA_POST_WRITE;
 		fault = s31_worker_rf_read_check(p, expected, clocks, power, false, !diag);
+		if (!fault && diag && diag->freq_clear &&
+		    p->freq_ana_state != S31_FREQ_ANA_PROVISIONAL)
+			fault = "ana18-observation";
 		if (!fault && ktime_compare(ktime_get(), deadline) >= 0)
 			fault = diag ? "final-deadline" : "read-deadline";
 	}
@@ -3081,6 +3174,15 @@ fail:
 	return -EIO;
 }
 
+static bool s31_worker_powered_ana_check(struct s31_prepared_bench *p, u32 master)
+{
+	u32 word = readl(p->b->ana + 0x18);
+
+	if (p->freq_ana_phase)
+		return s31_worker_freq_ana_match(p, word, NULL);
+	return word == master;
+}
+
 static bool s31_worker_powered_reg4_check(struct s31_prepared_bench *p,
 					  const u32 *expected, const u32 *clocks,
 					  ktime_t deadline, u64 reserve, u32 fe894)
@@ -3093,9 +3195,9 @@ static bool s31_worker_powered_reg4_check(struct s31_prepared_bench *p,
 	       ktime_compare(ktime_get(), deadline) < 0 &&
 	       s31_worker_pbus_sample(p, restored, restored->status, NULL, fe894) &&
 	       s31_worker_pbus_context(p, clocks) &&
-	       readl(p->b->ana + 0x18) == master &&
+	       s31_worker_powered_ana_check(p, master) &&
 	       !s31_worker_rf_read_check(p, expected, clocks, S31_RF_PWC_ON, false, false) &&
-	       readl(p->b->ana + 0x18) == master &&
+	       s31_worker_powered_ana_check(p, master) &&
 	       s31_worker_pbus_context(p, clocks) &&
 	       s31_worker_bias_time_check(p, reserve, false) &&
 	       ktime_compare(ktime_get(), deadline) < 0;
@@ -3361,6 +3463,7 @@ struct s31_rc_trial {
 	ktime_t deadline;
 	u64 reserve;
 	unsigned int commands;
+	bool freq_clear;
 };
 
 #define S31_RC_GATE_SLAVE	0x61
@@ -3419,6 +3522,7 @@ static int s31_worker_master1_command(struct s31_rc_trial *rc, u32 command)
 	struct s31_rf_read_diag diag = {
 		.fresh = true,
 		.reserve = rc->reserve,
+		.freq_clear = rc->freq_clear && command == S31_FREQ_CLEAR_WRITE,
 		.live = s31_worker_rc_live,
 		.context = rc->tsens,
 	};
@@ -3503,6 +3607,13 @@ static void s31_worker_rc_params(u8 code, int *params)
 
 static int s31_worker_guarded_master1_command(struct s31_rc_trial *rc, u32 command)
 {
+	if (rc->p->freq_ana_state == S31_FREQ_ANA_PROVISIONAL &&
+	    command != S31_FREQ_CLEAR_READ)
+		return -EIO;
+	if (rc->p->freq_ana_phase) {
+		rc->p->freq_ana_command = command;
+		rc->p->freq_ana_boundary = "precheck";
+	}
 	if (!s31_worker_rc_check(rc))
 		return -EIO;
 	return s31_worker_master1_command(rc, command);
@@ -3564,6 +3675,9 @@ static int s31_worker_freq_select(struct s31_rc_trial *rc, u32 select)
 	u32 cfg = rc->expected[S31_ANA_OBS_CFG];
 	u32 active = cfg ^ 0xffff;
 
+	rc->p->freq_ana_command = 0;
+	rc->p->freq_ana_boundary = "selector";
+
 	if (rc->expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
 	    (active && active != S31_RC_TSENS_SELECT &&
 	     active != S31_RFPLL_SELECT && active != S31_SDM_SELECT))
@@ -3602,16 +3716,30 @@ static int s31_worker_freq_update(struct s31_rc_trial *rc, u8 slave, u8 reg,
 				  u8 mask, u8 value)
 {
 	u8 old, next, readback;
+	u32 command;
 
 	if (s31_worker_freq_read(rc, slave, reg, &old))
 		return -EIO;
 	next = (old & ~mask) | value;
 	if (next == old)
 		return 0;
-	if (s31_worker_guarded_master1_command(rc, S31_ANA_WR | (next << 16) |
-						  (reg << 8) | slave) ||
-	    s31_worker_freq_read(rc, slave, reg, &readback) || readback != next)
+	command = S31_ANA_WR | (next << 16) | (reg << 8) | slave;
+	if (s31_worker_guarded_master1_command(rc, command) ||
+	    s31_worker_freq_read(rc, slave, reg, &readback))
 		return -EIO;
+	if (readback != next) {
+		if (rc->p->freq_ana_state == S31_FREQ_ANA_PROVISIONAL)
+			dev_err(rc->p->dev,
+				"modem-worker RFPLL ANA phase=%s cmd=%08x fault=byte-readback byte=%02x expected=%02x observed=%08x verified=%08x\n",
+				rc->p->freq_ana_phase, rc->p->freq_ana_command, readback,
+				next, rc->p->freq_ana_observed, rc->p->freq_ana_verified);
+		return -EIO;
+	}
+	if (rc->p->freq_ana_state == S31_FREQ_ANA_PROVISIONAL &&
+	    rc->p->freq_ana_command == S31_FREQ_CLEAR_READ && readback == 0x08) {
+		rc->p->freq_ana_verified = rc->p->freq_ana_observed;
+		rc->p->freq_ana_state = S31_FREQ_ANA_VERIFIED;
+	}
 	return 0;
 }
 
@@ -3636,6 +3764,9 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	rc->commands = 0;
 	rc->reserve = reserve;
 	rc->deadline = deadline;
+	p->freq_ana_verified = S31_FREQ_ANA_HIGH;
+	p->freq_ana_phase = stage;
+	p->freq_ana_boundary = "entry";
 	if (!p->worker_rfpll_freq || !p->worker_rfpll ||
 	    (p->xtal & S31_LP_XTAL_MHZ) != 40 ||
 	    !s31_worker_bias_time_check(p, reserve + S31_RFPLL_FREQ_MS, false) ||
@@ -3648,6 +3779,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 
 	entered = true;
 	stage = "rfpll-setup";
+	p->freq_ana_phase = stage;
 	if (s31_worker_freq_select(rc, S31_RFPLL_SELECT) ||
 	    s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 11, BIT(6), 0) ||
 	    s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 2, BIT(7), BIT(7)) ||
@@ -3655,6 +3787,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 		goto report;
 
 	stage = "sdm-program";
+	p->freq_ana_phase = stage;
 	if (s31_worker_freq_select(rc, S31_SDM_SELECT) ||
 	    s31_worker_freq_update(rc, S31_SDM_SLAVE, 0, BIT(3), 0))
 		goto report;
@@ -3666,20 +3799,34 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 		goto report;
 
 	stage = "baseline";
+	p->freq_ana_phase = stage;
 	if (s31_worker_freq_select(rc, S31_RFPLL_SELECT) ||
 	    s31_worker_freq_read(rc, S31_RFPLL_SLAVE, 7, &baseline))
 		goto report;
 	saw_low = !(baseline & S31_FREQ_CAL_DONE);
 
-	stage = "restart";
-	if (s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(6), 0) ||
-	    s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(5), 0) ||
-	    s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(5), BIT(5)) ||
-	    s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(6), BIT(6)))
+	stage = "restart-bit6-clear";
+	p->freq_ana_phase = stage;
+	if (s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(6), 0))
+		goto report;
+	stage = "restart-bit5-clear";
+	p->freq_ana_phase = stage;
+	rc->freq_clear = true;
+	if (s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(5), 0))
+		goto report;
+	rc->freq_clear = false;
+	stage = "restart-bit5-set";
+	p->freq_ana_phase = stage;
+	if (s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(5), BIT(5)))
+		goto report;
+	stage = "restart-bit6-set";
+	p->freq_ana_phase = stage;
+	if (s31_worker_freq_update(rc, S31_RFPLL_SLAVE, 0, BIT(6), BIT(6)))
 		goto report;
 	programmed = true;
 
 	stage = "status";
+	p->freq_ana_phase = stage;
 	rc->deadline = ktime_add_us(deadline, -S31_FREQ_RESTORE_US);
 	while (polls < ARRAY_SIZE(status)) {
 		usleep_range(S31_RFPLL_WAIT_US, S31_RFPLL_WAIT_US + 10);
@@ -3700,6 +3847,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	}
 
 	stage = "sdm-readback";
+	p->freq_ana_phase = stage;
 	rc->deadline = deadline;
 	if (s31_worker_freq_select(rc, S31_SDM_SELECT))
 		goto report;
@@ -3712,6 +3860,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	}
 
 	stage = "cap-read";
+	p->freq_ana_phase = stage;
 	if (s31_worker_freq_select(rc, S31_RFPLL_SELECT) ||
 	    s31_worker_freq_read(rc, S31_RFPLL_SLAVE, 5, &cap5))
 		goto report;
@@ -3723,6 +3872,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 		goto report;
 	cap_reads++;
 	stage = "restore";
+	p->freq_ana_phase = stage;
 	outcome = edge ? "done-edge" : "done-observed";
 	ret = 0;
 
@@ -3730,18 +3880,24 @@ report:
 	if (ret && !ktime_before(ktime_get(), rc->deadline))
 		outcome = "timeout";
 	rc->deadline = deadline;
-	if (entered && s31_worker_freq_select(rc, S31_RC_TSENS_SELECT)) {
+	p->freq_ana_phase = "restore";
+	/* An unverified observation cannot authorize a selector store. */
+	if (entered &&
+	    ((p->freq_ana_state != S31_FREQ_ANA_STRICT &&
+	      p->freq_ana_state != S31_FREQ_ANA_VERIFIED) ||
+	     s31_worker_freq_select(rc, S31_RC_TSENS_SELECT))) {
 		if (!ret)
 			outcome = "restore-failed";
 		ret = -EIO;
 	}
 	dev_info(p->dev,
-		 "S31_RFPLL_FREQ_RESET_REQUIRED generation=%llu outcome=%s stage=%s channel=%u mhz=%u word=%07x programmed=%u baseline=%02x polls=%u first=%02x last=%02x status=%*phN low_to_high=%u done=%u sdm_reads=%u sdm=%*phN cap_reads=%u cap5=%02x cap7=%02x cap12=%02x commands=%u route=%08x selector=%08x\n",
+		 "S31_RFPLL_FREQ_RESET_REQUIRED generation=%llu outcome=%s stage=%s channel=%u mhz=%u word=%07x programmed=%u baseline=%02x polls=%u first=%02x last=%02x status=%*phN low_to_high=%u done=%u sdm_reads=%u sdm=%*phN cap_reads=%u cap5=%02x cap7=%02x cap12=%02x commands=%u route=%08x selector=%08x ana_observed=%08x ana_verified=%08x\n",
 		 p->runtime->session.lease.live.generation, outcome, stage, S31_FREQ_CHANNEL,
 		 S31_FREQ_MHZ, S31_FREQ_WORD, programmed, baseline, polls, status[0],
 		 polls ? status[polls - 1] : 0, (int)polls, status, edge, done, sdm_reads,
 		 (int)ARRAY_SIZE(sdm), sdm, cap_reads, cap5, cap7, cap12, rc->commands,
-		 expected[S31_ANA_OBS_ROUTE], expected[S31_ANA_OBS_CFG]);
+		 expected[S31_ANA_OBS_ROUTE], expected[S31_ANA_OBS_CFG],
+		 p->freq_ana_observed, p->freq_ana_verified);
 	return ret;
 }
 
@@ -6952,8 +7108,13 @@ static long s31_worker_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		if (ret == S31_PHY_WORKER_MASTER_TERMINAL) {
 			s31_cal_fault(&r->session.lease);
 			s31_icg_bench_fault = true;
-			dev_info(p->dev, "S31_MASTER_TERMINAL_RESET_REQUIRED generation=%llu stores=2 ana18=2900e448\n",
-				 w->generation);
+			if (p->worker_rfpll_freq)
+				dev_info(p->dev,
+					 "S31_MASTER_TERMINAL_RESET_REQUIRED generation=%llu stores=2 ana18=%08x\n",
+					 w->generation, p->freq_ana_verified);
+			else
+				dev_info(p->dev, "S31_MASTER_TERMINAL_RESET_REQUIRED generation=%llu stores=2 ana18=2900e448\n",
+					 w->generation);
 			break;
 		}
 		if (ret == -EIO)
