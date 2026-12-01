@@ -68,6 +68,7 @@
 #define S31_RUNTIME_MASTER_TERMINAL_DT "esp,phy-master-terminal-trial"
 #define S31_RUNTIME_ANALOG_INVENTORY_DT "esp,phy-analog-inventory"
 #define S31_RUNTIME_TSENS_DAC_DT "esp,phy-tsens-dac-trial"
+#define S31_RUNTIME_RFPLL_DT "esp,phy-rfpll-chgp-trial"
 #define S31_RUNTIME_FILTER_DT "esp,phy-filter-program-trial"
 #define S31_RUNTIME_RC_DT "esp,phy-rc-measure-trial"
 #define S31_RUNTIME_TSENS_MEASURE_DT "esp,phy-tsens-measure-trial"
@@ -1089,6 +1090,7 @@ struct s31_prepared_bench {
 	bool worker_tsens_dac;
 	bool worker_rc;
 	bool worker_filter;
+	bool worker_rfpll;
 	unsigned int worker_pwdet_fe_stores;
 	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
@@ -2367,6 +2369,7 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_PWDET_FE_PARTIAL_MS		400
 #define S31_RC_MEASURE_MS		1500
 #define S31_FILTER_RC_MEASURE_MS	2000
+#define S31_RFPLL_CHGP_MS		5000
 #define S31_FILTER_PROGRAM_MS		4000
 #define S31_TSENS_MEASURE_MS		400
 #define S31_TSENS_SAMPLE_COUNT		8
@@ -2754,7 +2757,8 @@ unsafe:
 static unsigned int s31_worker_rc_chain_ms(const struct s31_prepared_bench *p)
 {
 	if (p->worker_filter)
-		return S31_FILTER_RC_MEASURE_MS + S31_FILTER_PROGRAM_MS;
+		return S31_FILTER_RC_MEASURE_MS + S31_FILTER_PROGRAM_MS +
+		       (p->worker_rfpll ? S31_RFPLL_CHGP_MS : 0);
 	return p->worker_rc ? S31_RC_MEASURE_MS : 0;
 }
 
@@ -3488,11 +3492,155 @@ static void s31_worker_rc_params(u8 code, int *params)
 		params[i + 2] = clamp(820 * x / (104 * divisors[i]) - 8, 0, limits[i]);
 }
 
-static int s31_worker_filter_command(struct s31_rc_trial *rc, u32 command)
+static int s31_worker_guarded_master1_command(struct s31_rc_trial *rc, u32 command)
 {
 	if (!s31_worker_rc_check(rc))
 		return -EIO;
 	return s31_worker_master1_command(rc, command);
+}
+
+/*
+ * The vendor route audit pairs CONF1 selector n with CONF2 route n + 2.
+ * RFPLL is the fourth slave (selector bit 5), on master 1 (route bit 7 clear).
+ */
+#define S31_RFPLL_SLAVE		0x62
+#define S31_RFPLL_SELECT		BIT(5)
+#define S31_RFPLL_ROUTE		BIT(7)
+#define S31_RFPLL_STATUS_REG	14
+#define S31_RFPLL_CONTROL_REG	15
+#define S31_RFPLL_STATUS_POLLS	32
+#define S31_RFPLL_WAIT_US		20
+
+static int s31_worker_rfpll_read(struct s31_rc_trial *rc, u8 reg, u8 *value)
+{
+	u32 spacer = (S31_RFPLL_CONTROL_REG << 8) | S31_RFPLL_SLAVE;
+	u32 command = (reg << 8) | S31_RFPLL_SLAVE;
+
+	/* Separate repeated status reads so command echo can prove bus freshness. */
+	if ((rc->expected[S31_ANA_OBS_CTRL1] & ~S31_ANA_RESULT_DATA) == command &&
+	    (reg != S31_RFPLL_STATUS_REG ||
+	     s31_worker_guarded_master1_command(rc, spacer)))
+		return -EIO;
+	if (s31_worker_guarded_master1_command(rc, command))
+		return -EIO;
+	*value = FIELD_GET(S31_ANA_RESULT_DATA, rc->expected[S31_ANA_OBS_CTRL1]);
+	return 0;
+}
+
+static int s31_worker_rfpll_store(struct s31_rc_trial *rc, u8 reg, u8 value, u8 *readback)
+{
+	u32 command = S31_ANA_WR | (value << 16) | (reg << 8) | S31_RFPLL_SLAVE;
+
+	if (s31_worker_guarded_master1_command(rc, command) ||
+	    s31_worker_rfpll_read(rc, reg, readback) || *readback != value)
+		return -EIO;
+	return 0;
+}
+
+/* Called only after all filter bytes and its restored endpoint were verified. */
+static int s31_worker_rfpll_chgp(struct s31_rc_trial *rc, u64 reserve)
+{
+	static const u8 regs[] = { 0, 4, S31_RFPLL_CONTROL_REG, 11, 21, 13 };
+	struct s31_prepared_bench *p = rc->p;
+	u32 *expected = rc->expected;
+	ktime_t start = ktime_get();
+	u8 values[] = { 0x68, 0xa8, 0, 0x44, 0x08, 0x0a };
+	u8 init_readback[ARRAY_SIZE(regs)] = {};
+	u8 status[S31_RFPLL_STATUS_POLLS] = {};
+	u8 saved = 0, baseline = 0, raw = 0, code = 0, derived = 0, final = 0;
+	unsigned int i, polls = 0;
+	bool saw_low = false, edge = false;
+	const char *stage = "filter-endpoint";
+	const char *outcome = "refused";
+	int ret = -EIO;
+
+	rc->commands = 0;
+	rc->reserve = reserve;
+	rc->deadline = ktime_add_us(start, S31_RFPLL_CHGP_MS * 1000);
+	if (!s31_worker_bias_time_check(p, reserve + S31_RFPLL_CHGP_MS, false) ||
+	    expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
+	    expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
+	    (expected[S31_ANA_OBS_CTRL1] & ~S31_ANA_RESULT_DATA) !=
+		((15 << 8) | S31_FILTER_SLAVE) ||
+	    !s31_worker_rc_check(rc))
+		goto report;
+
+	stage = "select";
+	if (s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RC_TSENS_SELECT, S31_RC_TSENS_SELECT) ||
+	    s31_worker_rc_conf(rc, S31_ANA_OBS_ROUTE, S31_ANA_CONF2, S31_RFPLL_ROUTE, 0) ||
+	    s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1, S31_RFPLL_SELECT, 0))
+		goto report;
+
+	stage = "save-reg15";
+	if (s31_worker_rfpll_read(rc, S31_RFPLL_CONTROL_REG, &saved))
+		goto report;
+
+	/* Only the verified RFPLL writes from phy_i2c_init1. */
+	stage = "init1-rfpll";
+	values[2] = saved;
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		if (s31_worker_rfpll_store(rc, regs[i], values[i], &init_readback[i]))
+			goto report;
+
+	stage = "baseline";
+	if (s31_worker_rfpll_read(rc, S31_RFPLL_STATUS_REG, &baseline))
+		goto report;
+	saw_low = !(baseline & BIT(7));
+
+	stage = "trigger";
+	if (s31_worker_rfpll_store(rc, S31_RFPLL_CONTROL_REG, saved & ~BIT(6), &final) ||
+	    s31_worker_rfpll_store(rc, S31_RFPLL_CONTROL_REG, final & ~BIT(5), &final) ||
+	    s31_worker_rfpll_store(rc, S31_RFPLL_CONTROL_REG, final | BIT(5), &final))
+		goto report;
+
+	stage = "status";
+	usleep_range(S31_RFPLL_WAIT_US, S31_RFPLL_WAIT_US + 10);
+	while (polls < ARRAY_SIZE(status)) {
+		if (s31_worker_rfpll_read(rc, S31_RFPLL_STATUS_REG, &raw))
+			goto report;
+		status[polls++] = raw;
+		code = raw & GENMASK(4, 0);
+		if (raw & BIT(7)) {
+			edge = saw_low;
+			break;
+		}
+		saw_low = true;
+	}
+	if (!(raw & BIT(7))) {
+		outcome = "timeout";
+		goto report;
+	}
+
+	stage = "program";
+	derived = min(31, 9 + 7 * code / 6);
+	if (s31_worker_rfpll_store(rc, S31_RFPLL_CONTROL_REG, final | BIT(6), &final) ||
+	    s31_worker_rfpll_store(rc, S31_RFPLL_CONTROL_REG,
+				   (final & ~GENMASK(4, 0)) | derived, &final))
+		goto report;
+
+	stage = "restore";
+	if (s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RFPLL_SELECT, S31_RFPLL_SELECT) ||
+	    s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1, S31_RC_TSENS_SELECT, 0) ||
+	    expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
+	    expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE)
+		goto report;
+	outcome = "chgp-complete";
+	ret = 0;
+
+report:
+	if (ret && ktime_compare(ktime_get(), rc->deadline) >= 0)
+		outcome = "timeout";
+	dev_info(p->dev,
+		 "S31_RFPLL_CHGP_RESET_REQUIRED generation=%llu outcome=%s stage=%s saved=%02x init_readback=%*phN baseline=%02x polls=%u status=%*phN low_to_high=%u raw=%02x done=%u code=%u derived=%u final=%02x commands=%u elapsed_us=%lld route=%08x selector=%08x ctrl0=%08x ctrl1=%08x\n",
+		 p->runtime->session.lease.live.generation, outcome, stage, saved,
+		 (int)ARRAY_SIZE(init_readback), init_readback, baseline, polls,
+		 (int)polls, status, edge, raw, !!(raw & BIT(7)), code, derived, final,
+		 rc->commands, ktime_us_delta(ktime_get(), start), expected[S31_ANA_OBS_ROUTE],
+		 expected[S31_ANA_OBS_CFG], expected[S31_ANA_OBS_CTRL0],
+		 expected[S31_ANA_OBS_CTRL1]);
+	return ret;
 }
 
 static int s31_worker_filter_program(struct s31_rc_trial *rc, u8 code,
@@ -3515,11 +3663,11 @@ static int s31_worker_filter_program(struct s31_rc_trial *rc, u8 code,
 	unsigned int i = 0, changed = 0;
 
 	rc->commands = 0;
-	rc->reserve = reserve;
+	rc->reserve = reserve + (p->worker_rfpll ? S31_RFPLL_CHGP_MS : 0);
 	rc->deadline = ktime_add_us(start, S31_FILTER_PROGRAM_MS * 1000);
 
 	/* Deselect TSENS before changing the route or selecting the filter. */
-	if (!s31_worker_bias_time_check(p, reserve + S31_FILTER_PROGRAM_MS, false) ||
+	if (!s31_worker_bias_time_check(p, rc->reserve + S31_FILTER_PROGRAM_MS, false) ||
 	    expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
 	    expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
 	    s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
@@ -3532,15 +3680,16 @@ static int s31_worker_filter_program(struct s31_rc_trial *rc, u8 code,
 	for (; i < ARRAY_SIZE(regs); i++) {
 		u32 command = (regs[i] << 8) | S31_FILTER_SLAVE;
 
-		if (s31_worker_filter_command(rc, command))
+		if (s31_worker_guarded_master1_command(rc, command))
 			goto fail;
 		readback[i] = FIELD_GET(S31_ANA_RESULT_DATA, expected[S31_ANA_OBS_CTRL1]);
 		if (readback[i] == values[i])
 			continue;
 
 		changed++;
-		if (s31_worker_filter_command(rc, S31_ANA_WR | (values[i] << 16) | command) ||
-		    s31_worker_filter_command(rc, command))
+		if (s31_worker_guarded_master1_command(rc, S31_ANA_WR |
+						       (values[i] << 16) | command) ||
+		    s31_worker_guarded_master1_command(rc, command))
 			goto fail;
 		readback[i] = FIELD_GET(S31_ANA_RESULT_DATA, expected[S31_ANA_OBS_CTRL1]);
 		if (readback[i] != values[i])
@@ -3561,6 +3710,8 @@ static int s31_worker_filter_program(struct s31_rc_trial *rc, u8 code,
 		 ktime_us_delta(ktime_get(), start), expected[S31_ANA_OBS_ROUTE],
 		 expected[S31_ANA_OBS_CFG], expected[S31_ANA_OBS_CTRL0],
 		 expected[S31_ANA_OBS_CTRL1]);
+	if (p->worker_rfpll)
+		return s31_worker_rfpll_chgp(rc, reserve);
 	return 0;
 
 fail:
@@ -3586,6 +3737,8 @@ static int s31_worker_rc_measure(struct s31_prepared_bench *p, u32 *expected,
 	lockdep_assert_held(&s31_icg_bench_lock);
 	if (p->worker_filter)
 		rc.reserve += S31_FILTER_PROGRAM_MS;
+	if (p->worker_rfpll)
+		rc.reserve += S31_RFPLL_CHGP_MS;
 	rc.deadline = ktime_add_us(start, rc_ms * 1000);
 	if (!s31_worker_bias_time_check(p, rc.reserve + rc_ms, false) ||
 	    expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
@@ -5227,6 +5380,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_RFPLL_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_FILTER_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_FILTER_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_RC_DT))
 		return -EINVAL;
@@ -6080,7 +6237,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->worker_filter)
+		if (p->worker_rfpll)
+			dwell_ms = S31_RUNTIME_RFPLL_DWELL_MS;
+		else if (p->worker_filter)
 			dwell_ms = S31_RUNTIME_FILTER_DWELL_MS;
 		else if (p->worker_rc)
 			dwell_ms = S31_RUNTIME_RC_DWELL_MS;
@@ -6681,6 +6840,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_pwdet_fe_partial = of_property_present(np, S31_RUNTIME_PWDET_FE_PARTIAL_DT);
 	p->worker_tsens_dac = of_property_present(np, S31_RUNTIME_TSENS_DAC_DT);
 	p->worker_rc = of_property_present(np, S31_RUNTIME_RC_DT);
+	p->worker_rfpll = of_property_present(np, S31_RUNTIME_RFPLL_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
 	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
