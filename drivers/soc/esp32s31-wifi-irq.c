@@ -65,6 +65,7 @@
 #define S31_RUNTIME_PBUS_GROUP_DT "esp,phy-pbus-group"
 #define S31_RUNTIME_BBPLL_REG4_DT "esp,phy-bbpll-reg4-observe"
 #define S31_RUNTIME_MASTER_TERMINAL_DT "esp,phy-master-terminal-trial"
+#define S31_RUNTIME_ANALOG_INVENTORY_DT "esp,phy-analog-inventory"
 #define S31_RUNTIME_PWDET_FE_PARTIAL_DT "esp,phy-pwdet-fe-partial"
 #define S31_RUNTIME_PWDET_FE_INVENTORY_DT "esp,phy-pwdet-fe-inventory"
 #define S31_RUNTIME_ADC_DIGITAL_DT "esp,phy-adc-digital-trial"
@@ -168,6 +169,9 @@ static const unsigned int s31_icg_offset[] = { 0x0c, 0x20 };
 #define S31_LP_CPU_FORCE_STALL	BIT(18)
 #define S31_LP_CPU_CTRL		0x004
 #define S31_LP_CPU_CLK_FORCE	BIT(30)
+
+#define S31_LP_TSENS_CTRL	0x030
+#define S31_LP_AON_SAR2_PWDET	0x068
 
 #define S31_LP_ADC_CTRL		0x020
 #define S31_LP_ADC_CLK_EN	BIT(30)
@@ -1076,6 +1080,7 @@ struct s31_prepared_bench {
 	bool worker_adc_digital, worker_adc_digital_pending;
 	bool worker_master_trial;
 	bool worker_pwdet_fe_inventory, worker_pwdet_fe_partial;
+	bool worker_analog_inventory;
 	unsigned int worker_pwdet_fe_stores;
 	unsigned int worker_master_stores;
 	bool worker_bias_m0_test, worker_bias_m0_store_pending;
@@ -3004,6 +3009,26 @@ static bool s31_worker_powered_reg4_check(struct s31_prepared_bench *p,
 	       ktime_compare(ktime_get(), deadline) < 0;
 }
 
+/* Only the physically qualified powered BBPLL read has a live command entry. */
+static int s31_worker_analog_read(struct s31_prepared_bench *p, u32 *expected,
+				  const u32 *clocks, u32 command, ktime_t deadline)
+{
+	struct s31_rf_read_diag diag = {};
+	unsigned int master;
+	u32 route = expected[S31_ANA_OBS_ROUTE];
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (command != S31_ANA_BBPLL_REG4 || !p->worker_powered_reg4_pending ||
+	    expected[S31_ANA_OBS_CFG] != 0xff7d ||
+	    route != (4 | S31_ANA_BBPLL_ROUTE))
+		return -EIO;
+
+	/* The command helper checks these exact route and selector words live. */
+	master = route & S31_ANA_BBPLL_ROUTE ? 0 : 1;
+	return s31_worker_rf_pwr_read(p, expected, clocks, S31_RF_PWC_ON,
+				      command, master, deadline, &diag);
+}
+
 static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 				   const u32 *clocks, ktime_t start, u64 reserve)
 {
@@ -3011,7 +3036,6 @@ static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 	ktime_t forward = ktime_add_us(start, S31_POWERED_REG4_FORWARD_MS * 1000);
 	ktime_t inverse;
 	u64 forward_reserve = reserve + S31_POWERED_REG4_INVERSE_MS;
-	struct s31_rf_read_diag diag = {};
 	unsigned int stage = 0, i;
 	u32 result = 0;
 
@@ -3046,8 +3070,7 @@ static int s31_worker_powered_reg4(struct s31_prepared_bench *p, u32 *expected,
 
 	for (i = 0; i < 2; i++) {
 		stage++;
-		if (s31_worker_rf_pwr_read(p, expected, clocks, S31_RF_PWC_ON,
-					   S31_ANA_BBPLL_REG4, 0, forward, &diag) ||
+		if (s31_worker_analog_read(p, expected, clocks, S31_ANA_BBPLL_REG4, forward) ||
 		    !s31_worker_powered_reg4_check(p, expected, clocks, forward,
 						   forward_reserve, 0) ||
 		    (i && expected[S31_ANA_OBS_CTRL0] != result))
@@ -3149,6 +3172,43 @@ static void s31_worker_pwdet_fe_report(struct s31_prepared_bench *p,
 		 words[6], words[7], words[8], words[9], words[10], words[11]);
 }
 
+/*
+ * The existing master check brackets reads of the shared LP registers
+ * and the FE background-control word. No slave command is issued here.
+ */
+static int s31_worker_analog_inventory(struct s31_prepared_bench *p,
+				       const u32 *expected, const u32 *clocks,
+				       ktime_t deadline, u64 reserve)
+{
+	u32 fe[2], tsens_clk[2], sar2[2];
+	unsigned int pass;
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!p->b->lp_aon || !p->b->lp_peri ||
+	    !s31_worker_master_check(p, expected, clocks, deadline, reserve, BIT(20)))
+		return -EIO;
+
+	for (pass = 0; pass < ARRAY_SIZE(fe); pass++) {
+		fe[pass] = readl(p->b->fe + 0x80c);
+		tsens_clk[pass] = readl(p->b->lp_peri + S31_LP_TSENS_CTRL);
+		if (ktime_compare(ktime_get(), deadline) >= 0 ||
+		    !s31_worker_bias_time_check(p, reserve, false) ||
+		    regmap_read(p->b->lp_aon, S31_LP_AON_SAR2_PWDET, &sar2[pass]) ||
+		    !s31_worker_master_check(p, expected, clocks, deadline, reserve, BIT(20)))
+			return -EIO;
+	}
+	if (fe[0] != fe[1] || tsens_clk[0] != tsens_clk[1] || sar2[0] != sar2[1] ||
+	    fe[0] == U32_MAX || tsens_clk[0] == U32_MAX || sar2[0] == U32_MAX)
+		return -EIO;
+
+	dev_info(p->dev,
+		 "S31_ANALOG_INVENTORY_RESET_REQUIRED generation=%llu fe80c=%08x lpperi30=%08x aon68=%08x ctrl0=%08x ctrl1=%08x cfg=%08x route=%08x\n",
+		 p->runtime->session.lease.live.generation, fe[0], tsens_clk[0], sar2[0],
+		 expected[S31_ANA_OBS_CTRL0], expected[S31_ANA_OBS_CTRL1],
+		 expected[S31_ANA_OBS_CFG], expected[S31_ANA_OBS_ROUTE]);
+	return 0;
+}
+
 static int s31_worker_pwdet_fe_partial(struct s31_prepared_bench *p,
 				       const u32 *expected, const u32 *clocks,
 				       u64 reserve)
@@ -3213,6 +3273,10 @@ static int s31_worker_pwdet_fe_partial(struct s31_prepared_bench *p,
 		p->worker_pwdet_fe_stores++;
 		writel(words[i], p->b->fe + s31_pwdet_fe_offsets[i]);
 	}
+
+	if (p->worker_analog_inventory &&
+	    s31_worker_analog_inventory(p, expected, clocks, deadline, reserve))
+		return -EIO;
 
 	s31_worker_pwdet_fe_report(p, "entry", baseline);
 	s31_worker_pwdet_fe_report(p, "pwdet", pwdet);
@@ -4489,6 +4553,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
+
+	if (of_property_present(dev->of_node, S31_RUNTIME_ANALOG_INVENTORY_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_PARTIAL_DT))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_PARTIAL_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_PWDET_FE_INVENTORY_DT))
@@ -5914,6 +5982,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_master_trial = of_property_present(np, S31_RUNTIME_MASTER_TERMINAL_DT);
 	p->worker_pwdet_fe_inventory = of_property_present(np, S31_RUNTIME_PWDET_FE_INVENTORY_DT);
 	p->worker_pwdet_fe_partial = of_property_present(np, S31_RUNTIME_PWDET_FE_PARTIAL_DT);
+	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
 	p->worker_write = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_WRITE_DT);
 	p->worker_fe_off = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FE_DT);
 	p->worker_freq = p->worker_rf || of_property_present(np, S31_RUNTIME_WORKER_FREQ_DT);
