@@ -72,6 +72,7 @@
 #define S31_RUNTIME_RFPLL_FREQ_DT "esp,phy-rfpll-freq-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
+#define S31_RUNTIME_RX_ACTIVE_DT "esp,phy-rx-active-trial"
 #define S31_RUNTIME_POST_CAP_DT "esp,phy-post-cap-prep-trial"
 #define S31_RUNTIME_RFPLL_CAP_DT "esp,phy-rfpll-cap-transfer-trial"
 #define S31_RUNTIME_FILTER_DT "esp,phy-filter-program-trial"
@@ -1112,6 +1113,8 @@ struct s31_prepared_bench {
 	bool worker_post_cap;
 	bool worker_sar2_xtal;
 	bool worker_rx_bootstrap;
+	bool worker_rx_active;
+	bool worker_rx_clock_on;
 	bool worker_rfpll_cap;
 	enum s31_freq_ana_state freq_ana_state;
 	u32 freq_ana_observed;
@@ -2073,15 +2076,22 @@ static const u32 s31_freq_states[] = {
 static int s31_worker_bias_sample(struct s31_prepared_bench *p, const u32 *expected);
 
 #define S31_PBUS_DEBUG_STATUS	0x40800a50
+#define S31_FE_RX_CLOCKS	GENMASK(15, 14)
+
+static u32 s31_worker_fe_rx_word(struct s31_prepared_bench *p)
+{
+	return s31_fe_states[2] | (p->worker_rx_clock_on ? S31_FE_RX_CLOCKS : 0);
+}
 
 static int s31_worker_freq_check(struct s31_prepared_bench *p, unsigned int stage,
 				 const u32 *ana_expected)
 {
 	u32 fe[3], ana[S31_ANA_OBS_COUNT];
 	u32 status = p->worker_pbus_pending && p->worker_pbus_debug ?
-		     S31_PBUS_DEBUG_STATUS : s31_fe_states[2];
+		     S31_PBUS_DEBUG_STATUS : s31_worker_fe_rx_word(p);
 
 	if (stage >= ARRAY_SIZE(s31_freq_states) || p->worker_fe_stage != 2 ||
+	    (p->worker_rx_clock_on && (stage != 3 || p->worker_pbus_pending)) ||
 	    !p->worker_bb_checked || p->held_fe[0] || p->held_fe[1] ||
 	    p->held_fe[2] != s31_fe_states[0] ||
 	    s31_runtime_fe_sample(p, fe) ||
@@ -2455,6 +2465,8 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_SAR2_XTAL_MS	400
 /* 339 stores with full resource checks and MMIO readback. */
 #define S31_RX_BOOTSTRAP_MS	4000
+#define S31_RX_ACTIVE_MS	250
+#define S31_RX_HOLD_US		20000
 #define S31_POST_CAP_MS		2000
 #define S31_RFPLL_CHGP_MS		5000
 #define S31_RFPLL_FREQ_MS		8000
@@ -2886,7 +2898,8 @@ unsafe:
 static unsigned int s31_worker_sar2_xtal_ms(const struct s31_prepared_bench *p)
 {
 	return (p->worker_sar2_xtal ? S31_SAR2_XTAL_MS : 0) +
-	       (p->worker_rx_bootstrap ? S31_RX_BOOTSTRAP_MS : 0);
+	       (p->worker_rx_bootstrap ? S31_RX_BOOTSTRAP_MS : 0) +
+	       (p->worker_rx_active ? S31_RX_ACTIVE_MS : 0);
 }
 
 static unsigned int s31_worker_post_cap_ms(const struct s31_prepared_bench *p)
@@ -2987,10 +3000,14 @@ static bool s31_worker_pbus_sample(struct s31_prepared_bench *p,
 	const u32 words[] = {
 		0x06050400, 0x110f0e07, 0x16151412,
 		0x1d1c1b17, 0x2826251e, 0x2d2c2b29,
-		state->latch, state->mode, state->status, fe894,
+		state->latch, state->mode,
+		p->worker_rx_clock_on ? s31_worker_fe_rx_word(p) : state->status, fe894,
 		state->target[0], state->target[1], 0, 0,
 	};
 	unsigned int pass, i;
+
+	if (p->worker_rx_clock_on && (state != &s31_pbus_group_states[0] || trigger))
+		return false;
 
 	for (pass = 0; pass < 2; pass++) {
 		for (i = 0; i < ARRAY_SIZE(offsets); i++) {
@@ -3004,7 +3021,8 @@ static bool s31_worker_pbus_sample(struct s31_prepared_bench *p,
 			}
 			value = readl(p->b->fe + offsets[i]);
 			if (((value ^ words[i]) & ~mask) &&
-			    !(offsets[i] == 0x890 && value == alternate_status))
+			    !(offsets[i] == 0x890 && !p->worker_rx_clock_on &&
+			      value == alternate_status))
 				return false;
 		}
 	}
@@ -3889,6 +3907,8 @@ static int s31_worker_sar2_store(struct s31_rc_trial *rc, u32 command, u8 value,
 #define S31_RX_GAIN_STROBE	BIT(19)
 #define S31_RX_AGC_CTRL		0x2c
 #define S31_RX_AGC_PULSE	BIT(23)
+#define S31_RX_AGC_GATE		0x30
+#define S31_RX_AGC_DISABLE	BIT(29)
 
 static int s31_worker_rx_store(struct s31_rc_trial *rc, void __iomem *addr,
 			       u32 mask, u32 value)
@@ -3905,6 +3925,119 @@ static int s31_worker_rx_store(struct s31_rc_trial *rc, void __iomem *addr,
 	}
 	writel(value, addr);
 	return readl(addr) == value ? 0 : -EIO;
+}
+
+static bool s31_worker_rx_word_matches(void __iomem *addr, u32 word)
+{
+	return readl(addr) == word && readl(addr) == word;
+}
+
+static int s31_worker_rx_clock(struct s31_rc_trial *rc, bool on)
+{
+	struct s31_prepared_bench *p = rc->p;
+	void __iomem *addr = p->b->fe + 0x890;
+	u32 next = s31_fe_states[2] | (on ? S31_FE_RX_CLOCKS : 0);
+
+	/* Both exact words keep the TX clock bits zero and force-off intact. */
+	if (p->worker_rx_clock_on == on || p->worker_pbus_pending ||
+	    !s31_worker_rc_check(rc) ||
+	    !s31_worker_rx_word_matches(addr, s31_worker_fe_rx_word(p)))
+		return -EIO;
+	writel(next, addr);
+	if (!s31_worker_rx_word_matches(addr, next))
+		return -EIO;
+	p->worker_rx_clock_on = on;
+	return s31_worker_rc_check(rc) ? 0 : -EIO;
+}
+
+static int s31_worker_rx_agc_store(struct s31_rc_trial *rc, void __iomem *addr,
+				   u32 old, u32 next)
+{
+	if (!rc->p->worker_rx_clock_on || !s31_worker_rc_check(rc) ||
+	    !s31_worker_rx_word_matches(addr, old))
+		return -EIO;
+	writel(next, addr);
+	return s31_worker_rx_word_matches(addr, next) ? 0 : -EIO;
+}
+
+static int s31_worker_rx_agc_pulse(struct s31_rc_trial *rc, u32 ctrl,
+				   unsigned int *verified)
+{
+	void __iomem *addr = rc->p->b->rx_agc + S31_RX_AGC_CTRL;
+	u32 high = ctrl | S31_RX_AGC_PULSE;
+
+	if (s31_worker_rx_agc_store(rc, addr, ctrl, high))
+		return -EIO;
+	(*verified)++;
+	if (s31_worker_rx_agc_store(rc, addr, high, ctrl))
+		return -EIO;
+	(*verified)++;
+	return 0;
+}
+
+static int s31_worker_rx_observe(struct s31_rc_trial *rc, u64 reserve)
+{
+	struct s31_prepared_bench *p = rc->p;
+	void __iomem *gate = p->b->rx_agc + S31_RX_AGC_GATE;
+	void __iomem *ctrl = p->b->rx_agc + S31_RX_AGC_CTRL;
+	unsigned int clocks = 0, gates = 0, pulse = 0, samples = 0;
+	u32 old = U32_MAX, enabled = U32_MAX, control = U32_MAX;
+	const char *stage = "entry";
+	int ret = -EIO;
+
+	rc->reserve = reserve;
+	rc->deadline = ktime_add_us(ktime_get(), S31_RX_ACTIVE_MS * 1000);
+	if (!s31_worker_bias_time_check(p, reserve + S31_RX_ACTIVE_MS, false) ||
+	    !s31_worker_rc_check(rc) || p->worker_rx_clock_on)
+		goto report;
+	old = readl(gate);
+	control = readl(ctrl);
+	if (old == U32_MAX || control == U32_MAX || control & S31_RX_AGC_PULSE ||
+	    !s31_worker_rx_word_matches(gate, old) ||
+	    !s31_worker_rx_word_matches(ctrl, control))
+		goto report;
+	enabled = old & ~S31_RX_AGC_DISABLE;
+
+	stage = "clock-enable";
+	if (s31_worker_rx_clock(rc, true))
+		goto report;
+	clocks++;
+	stage = "agc-enable";
+	if (s31_worker_rx_agc_store(rc, gate, old, enabled))
+		goto report;
+	gates++;
+	stage = "agc-pulse";
+	if (s31_worker_rx_agc_pulse(rc, control, &pulse))
+		goto report;
+
+	stage = "observe";
+	while (samples < 2) {
+		if (!s31_worker_rc_check(rc) ||
+		    !s31_worker_rx_word_matches(gate, enabled) ||
+		    !s31_worker_rx_word_matches(ctrl, control))
+			goto report;
+		if (++samples == 1)
+			usleep_range(S31_RX_HOLD_US, S31_RX_HOLD_US + 1000);
+	}
+
+	stage = "agc-restore";
+	if (s31_worker_rx_agc_store(rc, gate, enabled, old))
+		goto report;
+	gates++;
+	stage = "clock-restore";
+	if (s31_worker_rx_clock(rc, false))
+		goto report;
+	clocks++;
+	stage = "final";
+	if (s31_worker_rx_word_matches(gate, old) &&
+	    s31_worker_rx_word_matches(ctrl, control) && s31_worker_rc_check(rc))
+		ret = 0;
+report:
+	dev_info(p->dev,
+		 "S31_RX_ACTIVE_RESET_REQUIRED generation=%llu outcome=%s stage=%s clock_verified=%u agc_verified=%u pulse_edges=%u samples=%u agc_gate=%08x/%08x agc_ctrl=%08x\n",
+		 p->runtime->session.lease.live.generation, ret ? "failed" : "restored",
+		 stage, clocks, gates, pulse, samples, old, enabled, control);
+	return ret;
 }
 
 static int s31_worker_rx_bootstrap(struct s31_rc_trial *rc, u64 reserve)
@@ -3948,12 +4081,12 @@ static int s31_worker_rx_bootstrap(struct s31_rc_trial *rc, u64 reserve)
 	u32 word, observed;
 	int ret = -EIO;
 
-	rc->reserve = reserve;
+	rc->reserve = reserve + (p->worker_rx_active ? S31_RX_ACTIVE_MS : 0);
 	rc->deadline = ktime_add_us(ktime_get(), S31_RX_BOOTSTRAP_MS * 1000);
 	if (!banks[AGC] || !banks[BB_A4] || !banks[BB] || !banks[FE] ||
 	    rc->expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
 	    rc->expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
-	    !s31_worker_bias_time_check(p, reserve + S31_RX_BOOTSTRAP_MS, false) ||
+	    !s31_worker_bias_time_check(p, rc->reserve + S31_RX_BOOTSTRAP_MS, false) ||
 	    !s31_worker_rc_check(rc) ||
 	    (readl(banks[AGC] + S31_RX_AGC_CTRL) & S31_RX_AGC_PULSE))
 		goto report;
@@ -3999,6 +4132,8 @@ report:
 		 "S31_RX_BOOTSTRAP_RESET_REQUIRED generation=%llu outcome=%s stage=%s static_param2=bf port_readbacks=%u strobes_issued=%u register_readbacks=%u\n",
 		 p->runtime->session.lease.live.generation, ret ? "failed" : "prepared",
 		 stage, ports, strobes, steps_done);
+	if (!ret && p->worker_rx_active)
+		return s31_worker_rx_observe(rc, reserve);
 	return ret;
 }
 
@@ -4014,7 +4149,7 @@ static int s31_worker_sar2_xtal(struct s31_rc_trial *rc, u64 reserve)
 	bool program = false;
 	int ret = -EIO;
 
-	rc->reserve = reserve + (p->worker_rx_bootstrap ? S31_RX_BOOTSTRAP_MS : 0);
+	rc->reserve = reserve + s31_worker_sar2_xtal_ms(p) - S31_SAR2_XTAL_MS;
 	rc->deadline = ktime_add_us(ktime_get(), S31_SAR2_XTAL_MS * 1000);
 	rc->commands = 0;
 	if (!s31_worker_bias_time_check(p, rc->reserve + S31_SAR2_XTAL_MS, false) ||
@@ -6236,6 +6371,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_RX_ACTIVE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_RX_BOOTSTRAP_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_RX_BOOTSTRAP_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_SAR2_XTAL_DT))
 		return -EINVAL;
@@ -7113,7 +7252,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->worker_rx_bootstrap)
+		if (p->worker_rx_active)
+			dwell_ms = S31_RUNTIME_RX_ACTIVE_DWELL_MS;
+		else if (p->worker_rx_bootstrap)
 			dwell_ms = S31_RUNTIME_RX_BOOTSTRAP_DWELL_MS;
 		else if (p->worker_sar2_xtal)
 			dwell_ms = S31_RUNTIME_SAR2_XTAL_DWELL_MS;
@@ -7734,6 +7875,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_post_cap = of_property_present(np, S31_RUNTIME_POST_CAP_DT);
 	p->worker_sar2_xtal = of_property_present(np, S31_RUNTIME_SAR2_XTAL_DT);
 	p->worker_rx_bootstrap = of_property_present(np, S31_RUNTIME_RX_BOOTSTRAP_DT);
+	p->worker_rx_active = of_property_present(np, S31_RUNTIME_RX_ACTIVE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
 	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
