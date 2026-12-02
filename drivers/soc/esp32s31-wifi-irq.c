@@ -71,6 +71,7 @@
 #define S31_RUNTIME_RFPLL_DT "esp,phy-rfpll-chgp-trial"
 #define S31_RUNTIME_RFPLL_FREQ_DT "esp,phy-rfpll-freq-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
+#define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
 #define S31_RUNTIME_POST_CAP_DT "esp,phy-post-cap-prep-trial"
 #define S31_RUNTIME_RFPLL_CAP_DT "esp,phy-rfpll-cap-transfer-trial"
 #define S31_RUNTIME_FILTER_DT "esp,phy-filter-program-trial"
@@ -145,6 +146,7 @@ struct s31_icg_bench {
 	void __iomem *lp_peri, *adc, *ana, *tsens;
 	void __iomem *lp_sys, *pau, *lp_pwr, *fe, *bb80;
 	void __iomem *cmd_ram, *fe_update;
+	void __iomem *rx_agc, *rx_bb_a4, *rx_bb, *rx_fe;
 	u32 sar_clk, sar_date, sar_words[10];
 };
 
@@ -1109,6 +1111,7 @@ struct s31_prepared_bench {
 	bool worker_rfpll_freq;
 	bool worker_post_cap;
 	bool worker_sar2_xtal;
+	bool worker_rx_bootstrap;
 	bool worker_rfpll_cap;
 	enum s31_freq_ana_state freq_ana_state;
 	u32 freq_ana_observed;
@@ -2450,6 +2453,8 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_RC_MEASURE_MS		1500
 #define S31_FILTER_RC_MEASURE_MS	2000
 #define S31_SAR2_XTAL_MS	400
+/* 339 stores with full resource checks and MMIO readback. */
+#define S31_RX_BOOTSTRAP_MS	4000
 #define S31_POST_CAP_MS		2000
 #define S31_RFPLL_CHGP_MS		5000
 #define S31_RFPLL_FREQ_MS		8000
@@ -2878,10 +2883,15 @@ unsafe:
 	return -EIO;
 }
 
+static unsigned int s31_worker_sar2_xtal_ms(const struct s31_prepared_bench *p)
+{
+	return (p->worker_sar2_xtal ? S31_SAR2_XTAL_MS : 0) +
+	       (p->worker_rx_bootstrap ? S31_RX_BOOTSTRAP_MS : 0);
+}
+
 static unsigned int s31_worker_post_cap_ms(const struct s31_prepared_bench *p)
 {
-	return (p->worker_post_cap ? S31_POST_CAP_MS : 0) +
-	       (p->worker_sar2_xtal ? S31_SAR2_XTAL_MS : 0);
+	return (p->worker_post_cap ? S31_POST_CAP_MS : 0) + s31_worker_sar2_xtal_ms(p);
 }
 
 static unsigned int s31_worker_rfpll_freq_ms(const struct s31_prepared_bench *p)
@@ -3872,6 +3882,126 @@ static int s31_worker_sar2_store(struct s31_rc_trial *rc, u32 command, u8 value,
 	return 0;
 }
 
+#define S31_RX_GAIN_ENTRIES	79
+#define S31_RX_GAIN_CTRL	0x844
+#define S31_RX_GAIN_DATA	0x848
+#define S31_RX_GAIN_KEEP	GENMASK(31, 20)
+#define S31_RX_GAIN_STROBE	BIT(19)
+#define S31_RX_AGC_CTRL		0x2c
+#define S31_RX_AGC_PULSE	BIT(23)
+
+static int s31_worker_rx_store(struct s31_rc_trial *rc, void __iomem *addr,
+			       u32 mask, u32 value)
+{
+	if (!s31_worker_rc_check(rc))
+		return -EIO;
+	if (mask != U32_MAX) {
+		u32 old = readl(addr);
+
+		if (old == U32_MAX ||
+		    (addr == rc->p->b->rx_agc + S31_RX_AGC_CTRL && old & S31_RX_AGC_PULSE))
+			return -EIO;
+		value |= old & ~mask;
+	}
+	writel(value, addr);
+	return readl(addr) == value ? 0 : -EIO;
+}
+
+static int s31_worker_rx_bootstrap(struct s31_rc_trial *rc, u64 reserve)
+{
+	/* Experimental vendor ELF .data default phy_param[2] = 0xbf. */
+	static const u32 gain[] = { 0x40200000, 0xe2010080, 0x000000fe };
+	enum { AGC, BB_A4, BB, FE };
+	static const struct {
+		unsigned int bank;
+		u32 offset, mask, value;
+	} steps[] = {
+		{ AGC, 0x13c, GENMASK(24, 18), 78 << 18 },
+		{ AGC, 0x094, GENMASK(8, 2), 78 << 2 },
+		{ AGC, S31_RX_AGC_CTRL, GENMASK(14, 8), 79 << 8 },
+		{ AGC, 0x05c, GENMASK(18, 0), 3000 },
+		{ FE, 0, GENMASK(19, 4), (159 << 12) | (79 << 4) },
+		{ AGC, S31_RX_AGC_CTRL, GENMASK(31, 24), 0x32000000 },
+		{ AGC, 0x128, GENMASK(31, 24), 0xd2000000 },
+		{ AGC, 0x064, U32_MAX, 0x81825 },
+		{ AGC, 0x114, U32_MAX, 0x81825 },
+		{ BB, 0x70 - 4, U32_MAX, 0x8c7 },
+		{ BB_A4, 0, U32_MAX, 0x1721f },
+		{ BB, 0, BIT(26), 0 },
+		{ BB, 0x10 - 4, U32_MAX, 0x852a1 },
+		{ BB, 0x18 - 4, U32_MAX, 0x600030 },
+		{ BB, 0x1c - 4, U32_MAX, 0x010000a0 },
+		{ BB, 0x20 - 4, U32_MAX, 0x180 },
+		{ BB, 0x28 - 4, U32_MAX, 0xc0403020 },
+		{ BB, 0x2c - 4, U32_MAX, 0x01000080 },
+		{ BB, 0x78 - 4, 0x00700000, 0x00700000 },
+		{ AGC, 0x044, U32_MAX, 0xfe3fe1fe },
+		{ AGC, 0x048, U32_MAX, 0xff7da4f3 },
+		{ AGC, 0x104, U32_MAX, 0x06acc7c8 },
+		{ AGC, 0x124, U32_MAX, 0xb2208553 },
+	};
+	struct s31_prepared_bench *p = rc->p;
+	void __iomem *banks[] = { p->b->rx_agc, p->b->rx_bb_a4, p->b->rx_bb, p->b->rx_fe };
+	void __iomem *ctrl = p->b->fe + S31_RX_GAIN_CTRL;
+	const char *stage = "entry";
+	unsigned int strobes = 0, ports = 0, steps_done = 0, i;
+	u32 word, observed;
+	int ret = -EIO;
+
+	rc->reserve = reserve;
+	rc->deadline = ktime_add_us(ktime_get(), S31_RX_BOOTSTRAP_MS * 1000);
+	if (!banks[AGC] || !banks[BB_A4] || !banks[BB] || !banks[FE] ||
+	    rc->expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
+	    rc->expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
+	    !s31_worker_bias_time_check(p, reserve + S31_RX_BOOTSTRAP_MS, false) ||
+	    !s31_worker_rc_check(rc) ||
+	    (readl(banks[AGC] + S31_RX_AGC_CTRL) & S31_RX_AGC_PULSE))
+		goto report;
+
+	while (strobes < S31_RX_GAIN_ENTRIES) {
+		stage = "gain-data";
+		for (i = 0; i < ARRAY_SIZE(gain); i++) {
+			if (s31_worker_rx_store(rc, p->b->fe + S31_RX_GAIN_DATA + i * sizeof(u32),
+						U32_MAX, gain[i]))
+				goto report;
+			ports++;
+		}
+		stage = "gain-strobe";
+		if (!s31_worker_rc_check(rc))
+			goto report;
+		word = readl(ctrl);
+		if (word == U32_MAX)
+			goto report;
+		word &= S31_RX_GAIN_KEEP;
+		writel(word | S31_RX_GAIN_STROBE | (strobes << 11), ctrl);
+		strobes++;
+		/* Flush the port write and check only the preserved upper field. */
+		observed = readl(ctrl);
+		if (observed == U32_MAX || (observed & S31_RX_GAIN_KEEP) != word)
+			goto report;
+	}
+
+	/* Defer the AGC activation pulse and the modem-syscon clock change. */
+	stage = "registers";
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		if (s31_worker_rx_store(rc, banks[steps[i].bank] + steps[i].offset,
+					steps[i].mask, steps[i].value))
+			goto report;
+		steps_done++;
+	}
+
+	stage = "final";
+	if (s31_worker_rc_check(rc) &&
+	    !(readl(banks[AGC] + S31_RX_AGC_CTRL) & S31_RX_AGC_PULSE))
+		ret = 0;
+report:
+	dev_info(p->dev,
+		 "S31_RX_BOOTSTRAP_RESET_REQUIRED generation=%llu outcome=%s stage=%s static_param2=bf port_readbacks=%u strobes_issued=%u register_readbacks=%u\n",
+		 p->runtime->session.lease.live.generation, ret ? "failed" : "prepared",
+		 stage, ports, strobes, steps_done);
+	return ret;
+}
+
 static int s31_worker_sar2_xtal(struct s31_rc_trial *rc, u64 reserve)
 {
 	static const u8 xtal_regs[] = { 9, 7, 10 };
@@ -3884,10 +4014,10 @@ static int s31_worker_sar2_xtal(struct s31_rc_trial *rc, u64 reserve)
 	bool program = false;
 	int ret = -EIO;
 
-	rc->reserve = reserve;
+	rc->reserve = reserve + (p->worker_rx_bootstrap ? S31_RX_BOOTSTRAP_MS : 0);
 	rc->deadline = ktime_add_us(ktime_get(), S31_SAR2_XTAL_MS * 1000);
 	rc->commands = 0;
-	if (!s31_worker_bias_time_check(p, reserve + S31_SAR2_XTAL_MS, false) ||
+	if (!s31_worker_bias_time_check(p, rc->reserve + S31_SAR2_XTAL_MS, false) ||
 	    !s31_worker_rc_check(rc))
 		goto report;
 
@@ -3938,6 +4068,8 @@ report:
 		 p->runtime->session.lease.live.generation, ret ? "failed" : "prepared",
 		 stage, program, old, code, init, xtal_reads, xtal[0], xtal[1], xtal[2],
 		 rc->commands, rc->expected[S31_ANA_OBS_CFG], rc->expected[S31_ANA_OBS_ROUTE]);
+	if (!ret && p->worker_rx_bootstrap)
+		return s31_worker_rx_bootstrap(rc, reserve);
 	return ret;
 }
 
@@ -3958,7 +4090,7 @@ static int s31_worker_post_cap(struct s31_rc_trial *rc, u64 reserve)
 	const char *stage = "entry";
 	int ret = -EIO;
 
-	rc->reserve = reserve + (p->worker_sar2_xtal ? S31_SAR2_XTAL_MS : 0);
+	rc->reserve = reserve + s31_worker_sar2_xtal_ms(p);
 	rc->deadline = ktime_add_us(ktime_get(), S31_POST_CAP_MS * 1000);
 	if (!p->worker_rfpll_cap || !p->b->cmd_ram || !p->b->fe_update ||
 	    rc->expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
@@ -5931,6 +6063,33 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 		}
 	}
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_RX_BOOTSTRAP_DT)) {
+		b.rx_agc = esp32s31_wifi_map_snapshot(pdev, claims, "phy-rx-agc",
+						      0x20107000, 0x140);
+		if (IS_ERR(b.rx_agc)) {
+			ret = PTR_ERR(b.rx_agc);
+			goto out;
+		}
+		b.rx_bb_a4 = esp32s31_wifi_map_snapshot(pdev, claims, "phy-rx-bb-a4",
+							0x201078a4, 4);
+		if (IS_ERR(b.rx_bb_a4)) {
+			ret = PTR_ERR(b.rx_bb_a4);
+			goto out;
+		}
+		b.rx_bb = esp32s31_wifi_map_snapshot(pdev, claims, "phy-rx-bb",
+						     0x20108004, 0x78);
+		if (IS_ERR(b.rx_bb)) {
+			ret = PTR_ERR(b.rx_bb);
+			goto out;
+		}
+		b.rx_fe = esp32s31_wifi_map_snapshot(pdev, claims, "phy-rx-fe",
+						     0x201008bc, 4);
+		if (IS_ERR(b.rx_fe)) {
+			ret = PTR_ERR(b.rx_fe);
+			goto out;
+		}
+	}
+
 	/* The prepared dwell needs no transaction on the shared analog master. */
 	if (of_property_present(dev->of_node, "esp,modem-persistent-prepared-bench")) {
 		ret = s31_prepared_run(dev, claims, &b, syscon, lpcon);
@@ -6076,6 +6235,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
+
+	if (of_property_present(dev->of_node, S31_RUNTIME_RX_BOOTSTRAP_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_SAR2_XTAL_DT))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_SAR2_XTAL_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_POST_CAP_DT))
@@ -6950,7 +7113,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->worker_sar2_xtal)
+		if (p->worker_rx_bootstrap)
+			dwell_ms = S31_RUNTIME_RX_BOOTSTRAP_DWELL_MS;
+		else if (p->worker_sar2_xtal)
 			dwell_ms = S31_RUNTIME_SAR2_XTAL_DWELL_MS;
 		else if (p->worker_post_cap)
 			dwell_ms = S31_RUNTIME_POST_CAP_DWELL_MS;
@@ -7568,6 +7733,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rfpll_freq = of_property_present(np, S31_RUNTIME_RFPLL_FREQ_DT);
 	p->worker_post_cap = of_property_present(np, S31_RUNTIME_POST_CAP_DT);
 	p->worker_sar2_xtal = of_property_present(np, S31_RUNTIME_SAR2_XTAL_DT);
+	p->worker_rx_bootstrap = of_property_present(np, S31_RUNTIME_RX_BOOTSTRAP_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
 	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
