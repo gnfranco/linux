@@ -7,6 +7,8 @@
 #include <linux/cpu.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-direct.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -34,6 +36,7 @@
 
 #include "esp32s31-wifi-clock-lease.h"
 #include "esp32s31-wifi-runtime.h"
+#include "esp32s31-wifi-rx-dma.h"
 
 #define S31_RUNTIME_NEGATIVE_DT "esp,modem-runtime-negative-control"
 #define S31_HANDOFF_OBSERVE_DT "esp,modem-handoff-observe"
@@ -73,6 +76,7 @@
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
+#define S31_RUNTIME_RX_DMA_DT "esp,phy-rx-dma-prep"
 #define S31_RUNTIME_RX_NOISE_DT "esp,phy-rx-noise-trial"
 #define S31_RX_NOISE_AGC_PHYS 0x20107018
 #define S31_RX_NOISE_44_PHYS 0x20107c44
@@ -1126,7 +1130,7 @@ struct s31_prepared_bench {
 	bool worker_post_cap;
 	bool worker_sar2_xtal;
 	bool worker_rx_bootstrap;
-	bool worker_rx_active, worker_rx_analog, worker_rx_noise;
+	bool worker_rx_active, worker_rx_analog, worker_rx_noise, worker_rx_dma;
 	struct s31_rx_pbus_journal rx_pbus;
 	bool worker_rx_clock_on;
 	bool worker_rfpll_cap;
@@ -4329,6 +4333,55 @@ report:
 	return ret;
 }
 
+static int s31_worker_rx_dma_trial(struct s31_rc_trial *rc, u64 reserve)
+{
+	struct platform_device *pdev = READ_ONCE(s31_owner_bound);
+	struct device *owner = rc->p->dev;
+	struct device *dev;
+	dma_addr_t dma;
+	void *cpu;
+	int ret;
+
+	/* Detach waits for the worker mutex before releasing the binding. */
+	lockdep_assert_held(&s31_icg_bench_lock);
+	if (!pdev)
+		return -ENODEV;
+	dev = &pdev->dev;
+	if (dev_is_dma_coherent(dev) || get_dma_ops(dev) || device_iommu_mapped(dev)) {
+		dev_err(dev, "RX DMA trial requires direct allocation from the global pool\n");
+		return -EOPNOTSUPP;
+	}
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret) {
+		dev_err(dev, "RX DMA mask unavailable: %d\n", ret);
+		return ret;
+	}
+
+	cpu = dma_alloc_coherent(dev, S31_RX_DMA_BYTES, &dma, GFP_KERNEL);
+	if (!cpu)
+		return -ENOMEM;
+
+	/* MAC expects identity-mapped SRAM addresses, as on this board. */
+	if (!s31_rx_dma_range(dma, S31_RX_DMA_BYTES) ||
+	    dma_to_phys(dev, dma) != dma ||
+	    dma_to_phys(dev, dma + S31_RX_DMA_BYTES - 1) != dma + S31_RX_DMA_BYTES - 1 ||
+	    !s31_rx_dma_build(cpu, dma, dma + S31_RX_DMA_DESC_BYTES)) {
+		dev_err(dev, "RX DMA allocation outside identity-mapped pool: %pad\n", &dma);
+		ret = -ERANGE;
+		goto free;
+	}
+
+	dev_info(owner, "S31_RX_DMA_PREP base=%pad descriptors=%u buffer_bytes=%u tail=NULL armed=0\n",
+		 &dma, S31_RX_DMA_COUNT, S31_RX_DMA_BUF_SIZE);
+	dev_info(owner, "S31_RX_MAC_SNAPSHOT deferred: MAC/BB-disabled guard does not qualify MAC MMIO access\n");
+	ret = s31_worker_rx_observe(rc, reserve);
+free:
+	/* No DMA address was programmed into hardware. */
+	dma_free_coherent(dev, S31_RX_DMA_BYTES, cpu, dma);
+	return ret;
+}
+
 static int s31_worker_rx_bootstrap(struct s31_rc_trial *rc, u64 reserve)
 {
 	/* Experimental vendor ELF .data default phy_param[2] = 0xbf. */
@@ -4421,8 +4474,11 @@ report:
 		 "S31_RX_BOOTSTRAP_RESET_REQUIRED generation=%llu outcome=%s stage=%s static_param2=bf port_readbacks=%u strobes_issued=%u register_readbacks=%u\n",
 		 p->runtime->session.lease.live.generation, ret ? "failed" : "prepared",
 		 stage, ports, strobes, steps_done);
-	if (!ret && p->worker_rx_active)
+	if (!ret && p->worker_rx_active) {
+		if (p->worker_rx_dma)
+			return s31_worker_rx_dma_trial(rc, reserve);
 		return s31_worker_rx_observe(rc, reserve);
+	}
 	return ret;
 }
 
@@ -6675,6 +6731,12 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_DT) &&
+	    (!IS_ENABLED(CONFIG_DMA_GLOBAL_POOL) ||
+	     !of_property_present(dev->of_node, S31_RUNTIME_RX_ANALOG_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_RX_NOISE_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_RX_NOISE_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_RX_ANALOG_DT))
 		return -EINVAL;
@@ -8191,6 +8253,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rx_bootstrap = of_property_present(np, S31_RUNTIME_RX_BOOTSTRAP_DT);
 	p->worker_rx_active = of_property_present(np, S31_RUNTIME_RX_ACTIVE_DT);
 	p->worker_rx_analog = of_property_present(np, S31_RUNTIME_RX_ANALOG_DT);
+	p->worker_rx_dma = of_property_present(np, S31_RUNTIME_RX_DMA_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
