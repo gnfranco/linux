@@ -21,6 +21,7 @@
 #define S31_RUNTIME_RX_BOOTSTRAP_DWELL_MS 29400U
 #define S31_RUNTIME_RX_ACTIVE_DWELL_MS 29650U
 #define S31_RUNTIME_RX_ANALOG_DWELL_MS 31150U
+#define S31_RUNTIME_MAC_RX_DWELL_MS 33150U
 
 /*
  * Offline PREPARED orchestration. The independent owner zero-initializes
@@ -154,7 +155,8 @@ static inline int s31_runtime_start(struct s31_runtime *r, unsigned int dwell_ms
 	    dwell_ms != S31_RUNTIME_SAR2_XTAL_DWELL_MS &&
 	    dwell_ms != S31_RUNTIME_RX_BOOTSTRAP_DWELL_MS &&
 	    dwell_ms != S31_RUNTIME_RX_ACTIVE_DWELL_MS &&
-	    dwell_ms != S31_RUNTIME_RX_ANALOG_DWELL_MS)
+	    dwell_ms != S31_RUNTIME_RX_ANALOG_DWELL_MS &&
+	    dwell_ms != S31_RUNTIME_MAC_RX_DWELL_MS)
 		return -EINVAL;
 	if (l->phase == S31_CAL_QUARANTINED)
 		return -EIO;
