@@ -16,6 +16,7 @@
 #define S31_RUNTIME_FILTER_DWELL_MS 10000U
 #define S31_RUNTIME_RFPLL_DWELL_MS 15000U
 #define S31_RUNTIME_RFPLL_FREQ_DWELL_MS 23000U
+#define S31_RUNTIME_POST_CAP_DWELL_MS 25000U
 
 /*
  * Offline PREPARED orchestration. The independent owner zero-initializes
@@ -144,7 +145,8 @@ static inline int s31_runtime_start(struct s31_runtime *r, unsigned int dwell_ms
 	    dwell_ms != S31_RUNTIME_RC_DWELL_MS &&
 	    dwell_ms != S31_RUNTIME_FILTER_DWELL_MS &&
 	    dwell_ms != S31_RUNTIME_RFPLL_DWELL_MS &&
-	    dwell_ms != S31_RUNTIME_RFPLL_FREQ_DWELL_MS)
+	    dwell_ms != S31_RUNTIME_RFPLL_FREQ_DWELL_MS &&
+	    dwell_ms != S31_RUNTIME_POST_CAP_DWELL_MS)
 		return -EINVAL;
 	if (l->phase == S31_CAL_QUARANTINED)
 		return -EIO;
