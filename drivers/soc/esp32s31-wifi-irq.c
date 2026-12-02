@@ -70,6 +70,7 @@
 #define S31_RUNTIME_TSENS_DAC_DT "esp,phy-tsens-dac-trial"
 #define S31_RUNTIME_RFPLL_DT "esp,phy-rfpll-chgp-trial"
 #define S31_RUNTIME_RFPLL_FREQ_DT "esp,phy-rfpll-freq-trial"
+#define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_POST_CAP_DT "esp,phy-post-cap-prep-trial"
 #define S31_RUNTIME_RFPLL_CAP_DT "esp,phy-rfpll-cap-transfer-trial"
 #define S31_RUNTIME_FILTER_DT "esp,phy-filter-program-trial"
@@ -1107,6 +1108,7 @@ struct s31_prepared_bench {
 	bool worker_rfpll;
 	bool worker_rfpll_freq;
 	bool worker_post_cap;
+	bool worker_sar2_xtal;
 	bool worker_rfpll_cap;
 	enum s31_freq_ana_state freq_ana_state;
 	u32 freq_ana_observed;
@@ -2447,6 +2449,7 @@ static int s31_worker_clock_pair_restore(struct s31_prepared_bench *p)
 #define S31_PWDET_FE_PARTIAL_MS		400
 #define S31_RC_MEASURE_MS		1500
 #define S31_FILTER_RC_MEASURE_MS	2000
+#define S31_SAR2_XTAL_MS	400
 #define S31_POST_CAP_MS		2000
 #define S31_RFPLL_CHGP_MS		5000
 #define S31_RFPLL_FREQ_MS		8000
@@ -2875,10 +2878,15 @@ unsafe:
 	return -EIO;
 }
 
+static unsigned int s31_worker_post_cap_ms(const struct s31_prepared_bench *p)
+{
+	return (p->worker_post_cap ? S31_POST_CAP_MS : 0) +
+	       (p->worker_sar2_xtal ? S31_SAR2_XTAL_MS : 0);
+}
+
 static unsigned int s31_worker_rfpll_freq_ms(const struct s31_prepared_bench *p)
 {
-	return (p->worker_rfpll_freq ? S31_RFPLL_FREQ_MS : 0) +
-	       (p->worker_post_cap ? S31_POST_CAP_MS : 0);
+	return (p->worker_rfpll_freq ? S31_RFPLL_FREQ_MS : 0) + s31_worker_post_cap_ms(p);
 }
 
 static unsigned int s31_worker_rc_chain_ms(const struct s31_prepared_bench *p)
@@ -3545,7 +3553,8 @@ static int s31_worker_rc_conf(struct s31_rc_trial *rc, unsigned int index,
 	return s31_worker_rc_check(rc) ? 0 : -EIO;
 }
 
-static int s31_worker_master1_command(struct s31_rc_trial *rc, u32 command)
+static int s31_worker_rc_master_command(struct s31_rc_trial *rc, u32 command,
+					unsigned int master)
 {
 	struct s31_rf_read_diag diag = {
 		.fresh = true,
@@ -3557,10 +3566,10 @@ static int s31_worker_master1_command(struct s31_rc_trial *rc, u32 command)
 
 	rc->commands++;
 	if (s31_worker_rf_pwr_read(rc->p, rc->expected, rc->clocks, S31_RF_PWC_ON,
-				   command, 1, rc->deadline, &diag)) {
+				   command, master, rc->deadline, &diag)) {
 		dev_err(rc->p->dev,
-			"modem-worker master=1 cmd=%08x before=%08x status=%08x sampled=%u stage=%s fault=%s poll_us=%lld\n",
-			command, diag.before, diag.actual, diag.sampled, diag.stage,
+			"modem-worker master=%u cmd=%08x before=%08x status=%08x sampled=%u stage=%s fault=%s poll_us=%lld\n",
+			master, command, diag.before, diag.actual, diag.sampled, diag.stage,
 			diag.fault, diag.poll_us);
 		return -EIO;
 	}
@@ -3576,7 +3585,7 @@ static int s31_worker_rc_command(struct s31_rc_trial *rc, u32 select, u32 comman
 	    (rc->expected[S31_ANA_OBS_ROUTE] & S31_RC_ROUTE_MASK))
 		return -EIO;
 
-	return s31_worker_master1_command(rc, command);
+	return s31_worker_rc_master_command(rc, command, 1);
 }
 
 static int s31_worker_rc_read(struct s31_rc_trial *rc, u8 slave, u8 reg, u8 *data)
@@ -3644,7 +3653,7 @@ static int s31_worker_guarded_master1_command(struct s31_rc_trial *rc, u32 comma
 	}
 	if (!s31_worker_rc_check(rc))
 		return -EIO;
-	return s31_worker_master1_command(rc, command);
+	return s31_worker_rc_master_command(rc, command, 1);
 }
 
 /*
@@ -3832,6 +3841,106 @@ static void s31_worker_cmd_words(const struct s31_rc_trial *rc, u32 *words)
 	words[n] = S31_CMD_WORD(0x6a, 1, 0x7f);
 }
 
+#define S31_SAR2_SLAVE		0x69
+#define S31_SAR2_CODE_REG	4
+#define S31_SAR2_INIT_REG	3
+#define S31_SAR2_CODE_MASK	GENMASK(3, 0)
+#define S31_SAR2_CODE		(1400 >> 8)
+#define S31_SAR2_INIT		0x78
+#define S31_XTAL_SELECTOR	(0xffff ^ S31_RC_GATE_SELECT)
+
+static int s31_worker_sar2_xtal_command(struct s31_rc_trial *rc, u32 command,
+					unsigned int master, u8 *data)
+{
+	unsigned int latch = master ? S31_ANA_OBS_CTRL1 : S31_ANA_OBS_CTRL0;
+	u32 selector = master ? S31_XTAL_SELECTOR : S31_TSENS_DAC_SELECTOR;
+
+	if (rc->expected[S31_ANA_OBS_CFG] != selector ||
+	    rc->expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
+	    !s31_worker_rc_check(rc) ||
+	    s31_worker_rc_master_command(rc, command, master))
+		return -EIO;
+	*data = FIELD_GET(S31_ANA_RESULT_DATA, rc->expected[latch]);
+	return 0;
+}
+
+static int s31_worker_sar2_store(struct s31_rc_trial *rc, u32 command, u8 value, u8 *data)
+{
+	if (s31_worker_sar2_xtal_command(rc, S31_ANA_WR | (value << 16) | command, 0, data) ||
+	    s31_worker_sar2_xtal_command(rc, command, 0, data) || *data != value)
+		return -EIO;
+	return 0;
+}
+
+static int s31_worker_sar2_xtal(struct s31_rc_trial *rc, u64 reserve)
+{
+	static const u8 xtal_regs[] = { 9, 7, 10 };
+	const u32 sar2_code = (S31_SAR2_CODE_REG << 8) | S31_SAR2_SLAVE;
+	const u32 sar2_init = (S31_SAR2_INIT_REG << 8) | S31_SAR2_SLAVE;
+	struct s31_prepared_bench *p = rc->p;
+	const char *stage = "entry";
+	u8 old = 0, code = 0, init = 0, xtal[ARRAY_SIZE(xtal_regs)] = {};
+	unsigned int i, xtal_reads = 0;
+	bool program = false;
+	int ret = -EIO;
+
+	rc->reserve = reserve;
+	rc->deadline = ktime_add_us(ktime_get(), S31_SAR2_XTAL_MS * 1000);
+	rc->commands = 0;
+	if (!s31_worker_bias_time_check(p, reserve + S31_SAR2_XTAL_MS, false) ||
+	    !s31_worker_rc_check(rc))
+		goto report;
+
+	/* PERIF/SAR2 shares the live TSENS selector and master 0 route. */
+	stage = "sar2-read";
+	if (s31_worker_sar2_xtal_command(rc, sar2_code, 0, &old))
+		goto report;
+	code = old;
+	program = !(old & S31_SAR2_CODE_MASK);
+	if (program) {
+		stage = "sar2-code";
+		if (s31_worker_sar2_store(rc, sar2_code, old | S31_SAR2_CODE, &code))
+			goto report;
+		stage = "sar2-init";
+		if (s31_worker_sar2_store(rc, sar2_init, S31_SAR2_INIT, &init))
+			goto report;
+	}
+
+	/* The RC gate slave is on master 1 with route bit 10 already clear. */
+	stage = "xtal-select";
+	if (s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RC_TSENS_SELECT, S31_RC_TSENS_SELECT) ||
+	    s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1, S31_RC_GATE_SELECT, 0))
+		goto report;
+
+	stage = "xtal-read";
+	for (i = 0; i < ARRAY_SIZE(xtal_regs); i++) {
+		if (s31_worker_sar2_xtal_command(rc, (xtal_regs[i] << 8) | S31_RC_GATE_SLAVE,
+						 1, &xtal[i]))
+			break;
+		xtal_reads++;
+	}
+
+	/* The guarded restore refuses stores if the command lost live ownership. */
+	if (s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+			       S31_RC_GATE_SELECT, S31_RC_GATE_SELECT) ||
+	    s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1, S31_RC_TSENS_SELECT, 0)) {
+		stage = "xtal-restore";
+		goto report;
+	}
+	if (xtal_reads == ARRAY_SIZE(xtal_regs)) {
+		stage = "final";
+		ret = 0;
+	}
+report:
+	dev_info(p->dev,
+		 "S31_SAR2_XTAL_PREP_RESET_REQUIRED generation=%llu outcome=%s stage=%s program=%u sar2_reg4=%02x/%02x sar2_reg3=%02x xtal_reads=%u xtal_reg9=%02x xtal_reg7=%02x xtal_reg10=%02x commands=%u selector=%08x route=%08x\n",
+		 p->runtime->session.lease.live.generation, ret ? "failed" : "prepared",
+		 stage, program, old, code, init, xtal_reads, xtal[0], xtal[1], xtal[2],
+		 rc->commands, rc->expected[S31_ANA_OBS_CFG], rc->expected[S31_ANA_OBS_ROUTE]);
+	return ret;
+}
+
 static int s31_worker_post_cap(struct s31_rc_trial *rc, u64 reserve)
 {
 	static const struct {
@@ -3849,12 +3958,12 @@ static int s31_worker_post_cap(struct s31_rc_trial *rc, u64 reserve)
 	const char *stage = "entry";
 	int ret = -EIO;
 
-	rc->reserve = reserve;
+	rc->reserve = reserve + (p->worker_sar2_xtal ? S31_SAR2_XTAL_MS : 0);
 	rc->deadline = ktime_add_us(ktime_get(), S31_POST_CAP_MS * 1000);
 	if (!p->worker_rfpll_cap || !p->b->cmd_ram || !p->b->fe_update ||
 	    rc->expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
 	    rc->expected[S31_ANA_OBS_ROUTE] != S31_TSENS_DAC_ROUTE ||
-	    !s31_worker_bias_time_check(p, reserve + S31_POST_CAP_MS, false))
+	    !s31_worker_bias_time_check(p, rc->reserve + S31_POST_CAP_MS, false))
 		goto report;
 
 	/*
@@ -3922,6 +4031,8 @@ report:
 		 stage, written, checked, ram_expected, ram_observed, fe_stores, latch,
 		 (u32)S31_FE_UPDATE_LATCH_MASK, adc, (u32)S31_FE_UPDATE_ADC_MASK, dac,
 		 (u32)S31_FE_UPDATE_DAC_MASK);
+	if (!ret && p->worker_sar2_xtal)
+		return s31_worker_sar2_xtal(rc, reserve);
 	return ret;
 }
 
@@ -3945,7 +4056,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	int ret = -EIO;
 
 	rc->commands = 0;
-	rc->reserve = reserve + (p->worker_post_cap ? S31_POST_CAP_MS : 0);
+	rc->reserve = reserve + s31_worker_post_cap_ms(p);
 	rc->deadline = ktime_add_us(deadline, -S31_FREQ_RESTORE_US);
 	p->freq_ana_verified = S31_FREQ_ANA_HIGH;
 	p->freq_ana_phase = stage;
@@ -5966,6 +6077,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_SAR2_XTAL_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_POST_CAP_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_POST_CAP_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_RFPLL_CAP_DT))
 		return -EINVAL;
@@ -6835,7 +6950,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->worker_post_cap)
+		if (p->worker_sar2_xtal)
+			dwell_ms = S31_RUNTIME_SAR2_XTAL_DWELL_MS;
+		else if (p->worker_post_cap)
 			dwell_ms = S31_RUNTIME_POST_CAP_DWELL_MS;
 		else if (p->worker_rfpll_freq)
 			dwell_ms = S31_RUNTIME_RFPLL_FREQ_DWELL_MS;
@@ -7450,6 +7567,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rfpll = of_property_present(np, S31_RUNTIME_RFPLL_DT);
 	p->worker_rfpll_freq = of_property_present(np, S31_RUNTIME_RFPLL_FREQ_DT);
 	p->worker_post_cap = of_property_present(np, S31_RUNTIME_POST_CAP_DT);
+	p->worker_sar2_xtal = of_property_present(np, S31_RUNTIME_SAR2_XTAL_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
 	p->worker_analog_inventory = of_property_present(np, S31_RUNTIME_ANALOG_INVENTORY_DT);
