@@ -26,6 +26,8 @@
 #define S31_RUNTIME_MAC_POLICY_DWELL_MS (S31_RUNTIME_MAC_RX_DWELL_MS + S31_MAC_POLICY_MS)
 #define S31_MAC_TX_MS 1000U
 #define S31_RUNTIME_MAC_TX_DWELL_MS (S31_RUNTIME_MAC_POLICY_DWELL_MS + S31_MAC_TX_MS)
+#define S31_MAC_RESPONSE_MS 1000U
+#define S31_RUNTIME_MAC_RESPONSE_DWELL_MS (S31_RUNTIME_MAC_TX_DWELL_MS + S31_MAC_RESPONSE_MS)
 
 /*
  * Offline PREPARED orchestration. The independent owner zero-initializes
@@ -162,7 +164,8 @@ static inline int s31_runtime_start(struct s31_runtime *r, unsigned int dwell_ms
 	    dwell_ms != S31_RUNTIME_RX_ANALOG_DWELL_MS &&
 	    dwell_ms != S31_RUNTIME_MAC_RX_DWELL_MS &&
 	    dwell_ms != S31_RUNTIME_MAC_POLICY_DWELL_MS &&
-	    dwell_ms != S31_RUNTIME_MAC_TX_DWELL_MS)
+	    dwell_ms != S31_RUNTIME_MAC_TX_DWELL_MS &&
+	    dwell_ms != S31_RUNTIME_MAC_RESPONSE_DWELL_MS)
 		return -EINVAL;
 	if (l->phase == S31_CAL_QUARANTINED)
 		return -EIO;
