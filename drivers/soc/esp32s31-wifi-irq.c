@@ -4339,6 +4339,9 @@ report:
 #define S31_MAC_RX_ENABLE	BIT(31)
 #define S31_MAC_RX_BASE		0x04
 #define S31_MAC_RX_CLK1		0x003be5ff
+#define S31_MAC_RX_D51_DMA	0x2f034000
+#define S31_MAC_RX_D51_BASE	0x00034000
+#define S31_MAC_RX_WINDOW_HI	0x2f000000
 
 static bool s31_worker_mac_rx_guard(struct s31_rc_trial *rc)
 {
@@ -4382,7 +4385,7 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 		{ 0x20104c48, 4 },  /* Event status */
 	};
 	static const u32 baseline[] = {
-		0x8005b000, 0x00800000, 0, 0, 0x0007ffff, 0, 0x2f000000, 0,
+		0x8005b000, 0x00800000, 0, 0, 0x0007ffff, 0, S31_MAC_RX_WINDOW_HI, 0,
 	};
 	static const struct {
 		const char *forward, *inverse;
@@ -4390,13 +4393,15 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 	} fields[] = {
 		{ "window-c68", "restore-c68", GENMASK(19, 0), 0x000fffff },
 		{ "window-c6c", "restore-c6c", GENMASK(19, 0), 4 },
-		{ "window-c70", "restore-c70", GENMASK(31, 20), 0x2f000000 },
+		{ "window-c70", "restore-c70", GENMASK(31, 20), S31_MAC_RX_WINDOW_HI },
 	};
 	struct s31_prepared_bench *p = rc->p;
 	void __iomem *map[ARRAY_SIZE(windows)];
 	const char *stage = "claim";
+	const char *encoding = "unverified";
 	u32 before[ARRAY_SIZE(baseline)][2], forward[2], inverse[2], ctrl[2];
-	u32 window[2];
+	u32 window[2], forward_window[2];
+	bool exact;
 	unsigned int claimed = 0, i, offset, word = 0;
 	int ret = -EIO;
 
@@ -4405,6 +4410,7 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 	memset(inverse, 0xff, sizeof(inverse));
 	memset(ctrl, 0xff, sizeof(ctrl));
 	memset(window, 0xff, sizeof(window));
+	memset(forward_window, 0xff, sizeof(forward_window));
 
 	rc->reserve = reserve;
 	rc->deadline = ktime_add_us(ktime_get(), S31_MAC_RX_MS * 1000);
@@ -4471,14 +4477,27 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 	memset(inverse, 0xff, sizeof(inverse));
 	*pin = true;
 	writel(dma, map[0] + S31_MAC_RX_BASE);
-	if (!s31_worker_mac_rx_pair(rc, map[0] + S31_MAC_RX_BASE, forward) ||
-	    forward[0] != dma)
+	if (!s31_worker_mac_rx_pair(rc, map[0] + S31_MAC_RX_BASE, forward))
+		goto report;
+	exact = forward[0] == dma;
+	/* Admit only the D51 observation on the non-exact path. */
+	if (!exact && (dma != S31_MAC_RX_D51_DMA ||
+		       forward[0] != S31_MAC_RX_D51_BASE))
+		goto report;
+
+	stage = "forward-window";
+	if (!s31_worker_mac_rx_pair(rc, map[1] + 2 * sizeof(u32), forward_window) ||
+	    forward_window[0] != S31_MAC_RX_WINDOW_HI ||
+	    (dma & GENMASK(31, 20)) != forward_window[0])
+		goto report;
+	if (!exact && (forward_window[0] | forward[0]) != dma)
 		goto report;
 
 	stage = "inverse";
 	if (!s31_worker_mac_rx_disabled(rc, map[0], ctrl) ||
 	    !s31_worker_mac_rx_guard(rc))
 		goto report;
+	encoding = exact ? "exact" : "d51-observed";
 	writel(baseline[1], map[0] + S31_MAC_RX_BASE);
 
 	stage = "restore";
@@ -4486,8 +4505,6 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 	    inverse[0] != baseline[1] ||
 	    !s31_worker_mac_rx_disabled(rc, map[0], ctrl))
 		goto report;
-	*pin = false;
-
 	for (i = ARRAY_SIZE(fields); i-- > 0;) {
 		void __iomem *reg = map[1] + i * sizeof(u32);
 		u32 old = before[4 + i][0];
@@ -4508,6 +4525,7 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 	    !s31_worker_mac_rx_guard(rc))
 		goto report;
 
+	*pin = false;
 	stage = "restored";
 	ret = 0;
 
@@ -4519,8 +4537,9 @@ report:
 		 before[4][0], before[4][1], before[5][0], before[5][1],
 		 before[6][0], before[6][1], before[7][0], before[7][1]);
 	dev_info(p->dev,
-		 "S31_MAC_RX_BASE stage=%s forward=%08x/%08x inverse=%08x/%08x ctrl=%08x/%08x pinned=%u armed=0\n",
-		 stage, forward[0], forward[1], inverse[0], inverse[1], ctrl[0], ctrl[1], *pin);
+		 "S31_MAC_RX_BASE stage=%s forward=%08x/%08x inverse=%08x/%08x ctrl=%08x/%08x pinned=%u armed=0 encoding=%s forward_c70=%08x/%08x\n",
+		 stage, forward[0], forward[1], inverse[0], inverse[1], ctrl[0], ctrl[1], *pin,
+		 encoding, forward_window[0], forward_window[1]);
 	dev_info(p->dev, "S31_MAC_RX_WINDOW stage=%s readback=%08x/%08x\n",
 		 stage, window[0], window[1]);
 	while (claimed--) {
