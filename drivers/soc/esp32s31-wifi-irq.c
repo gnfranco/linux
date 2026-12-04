@@ -77,6 +77,7 @@
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
 #define S31_RUNTIME_MAC_POLICY_DT "esp,phy-mac-policy-observe"
+#define S31_RUNTIME_MAC_TX_DT "esp,phy-mac-tx-observe"
 #define S31_RUNTIME_MAC_RX_DT "esp,phy-mac-rx-prep"
 #define S31_RUNTIME_RX_DMA_DT "esp,phy-rx-dma-prep"
 #define S31_RUNTIME_RX_NOISE_DT "esp,phy-rx-noise-trial"
@@ -1135,6 +1136,7 @@ struct s31_prepared_bench {
 	bool worker_rx_active, worker_rx_analog, worker_rx_noise, worker_rx_dma;
 	bool worker_mac_rx;
 	bool worker_mac_policy;
+	bool worker_mac_tx;
 	struct s31_rx_pbus_journal rx_pbus;
 	bool worker_rx_clock_on;
 	bool worker_rfpll_cap;
@@ -2932,7 +2934,8 @@ static unsigned int s31_worker_rx_active_ms(const struct s31_prepared_bench *p)
 static unsigned int s31_worker_mac_rx_ms(const struct s31_prepared_bench *p)
 {
 	return (p->worker_mac_rx ? S31_MAC_RX_MS : 0) +
-	       (p->worker_mac_policy ? S31_MAC_POLICY_MS : 0);
+	       (p->worker_mac_policy ? S31_MAC_POLICY_MS : 0) +
+	       (p->worker_mac_tx ? S31_MAC_TX_MS : 0);
 }
 
 static unsigned int s31_worker_sar2_xtal_ms(const struct s31_prepared_bench *p)
@@ -4382,30 +4385,40 @@ static bool s31_worker_mac_rx_disabled(struct s31_rc_trial *rc,
 	return s31_worker_mac_rx_pair(rc, reg, words) && words[0] == 0x0005b000;
 }
 
-static int s31_worker_mac_policy_snapshot(struct s31_rc_trial *rc, u64 reserve,
-					  void __iomem *rx_ctrl)
+static int s31_worker_mac_snapshot(struct s31_rc_trial *rc, u64 reserve,
+				   void __iomem *rx_ctrl, bool tx)
 {
-	static const u32 addresses[] = {
+	static const u32 policy_addresses[] = {
 		/* hal_mac_rx_set_policy bounds q to 0..2. */
 		0x201040d8, 0x201040dc, 0x201040e0,
 		/* hal_sniffer_enable and hal_sniffer_rx_set_promis selector 0. */
 		0x201040e4, 0x20104c40,
 	};
+	static const u32 tx_addresses[] = {
+		/* lmac_stop_hw_txq supplies q = 0..4, a partial inventory. */
+		0x20104d70, 0x20104d60, 0x20104d50, 0x20104d40, 0x20104d30,
+		/* hal_disable_mac RMW and hal_mac_init/deinit retention RMW. */
+		0x20104c00, 0x20104cac,
+	};
+	const u32 *addresses = tx ? tx_addresses : policy_addresses;
+	size_t count = tx ? ARRAY_SIZE(tx_addresses) : ARRAY_SIZE(policy_addresses);
+	unsigned int duration = tx ? S31_MAC_TX_MS : S31_MAC_POLICY_MS;
 	struct s31_prepared_bench *p = rc->p;
 	const char *stage = "entry";
-	u32 words[ARRAY_SIZE(addresses)][2];
-	unsigned int reads[ARRAY_SIZE(addresses)] = {};
+	u32 words[ARRAY_SIZE(tx_addresses)][2];
+	unsigned int reads[ARRAY_SIZE(tx_addresses)] = {};
 	unsigned int i, completed = 0;
+	u64 generation = p->runtime->session.lease.live.generation;
 	u32 ctrl[2];
 	int ret = -EIO;
 
 	memset(words, 0xff, sizeof(words));
 	rc->reserve = reserve;
-	rc->deadline = ktime_add_us(ktime_get(), S31_MAC_POLICY_MS * 1000);
-	if (!s31_worker_bias_time_check(p, reserve + S31_MAC_POLICY_MS, false))
+	rc->deadline = ktime_add_us(ktime_get(), duration * 1000);
+	if (!s31_worker_bias_time_check(p, reserve + duration, false))
 		goto report;
 
-	for (i = 0; i < ARRAY_SIZE(addresses); i++) {
+	for (i = 0; i < count; i++) {
 		u32 addr = addresses[i];
 		void __iomem *reg;
 
@@ -4441,15 +4454,30 @@ static int s31_worker_mac_policy_snapshot(struct s31_rc_trial *rc, u64 reserve,
 	ret = 0;
 
 report:
-	for (i = 0; i < ARRAY_SIZE(addresses); i++)
+	for (i = 0; i < count; i++) {
+		if (tx) {
+			int q = i < 5 ? (int)i : -1;
+			bool queue_pair = q >= 0 && i < completed;
+
+			dev_info(p->dev,
+				 "S31_MAC_TX_WORD generation=%llu addr=%08x reads=%u pair=%08x/%08x q=%d valid_bit=%d enabled_bit=%d\n",
+				 generation, addresses[i], reads[i], words[i][0], words[i][1],
+				 q, queue_pair ? (int)!!(words[i][0] & BIT(30)) : -1,
+				 queue_pair ? (int)!!(words[i][0] & BIT(31)) : -1);
+		} else {
+			dev_info(p->dev,
+				 "S31_MAC_POLICY_WORD generation=%llu addr=%08x reads=%u pair=%08x/%08x\n",
+				 generation, addresses[i], reads[i], words[i][0], words[i][1]);
+		}
+	}
+	if (tx)
 		dev_info(p->dev,
-			 "S31_MAC_POLICY_WORD generation=%llu addr=%08x reads=%u pair=%08x/%08x\n",
-			 p->runtime->session.lease.live.generation, addresses[i], reads[i],
-			 words[i][0], words[i][1]);
-	dev_info(p->dev,
-		 "S31_MAC_POLICY_RESET_REQUIRED generation=%llu outcome=%s stage=%s completed=%u total=%zu\n",
-		 p->runtime->session.lease.live.generation, ret ? "failed" : "observed",
-		 stage, completed, ARRAY_SIZE(addresses));
+			 "S31_MAC_TX_RESET_REQUIRED generation=%llu outcome=%s stage=%s completed=%u total=%zu inventory=partial\n",
+			 generation, ret ? "failed" : "observed", stage, completed, count);
+	else
+		dev_info(p->dev,
+			 "S31_MAC_POLICY_RESET_REQUIRED generation=%llu outcome=%s stage=%s completed=%u total=%zu\n",
+			 generation, ret ? "failed" : "observed", stage, completed, count);
 	return ret;
 }
 
@@ -4491,7 +4519,7 @@ static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
 	memset(window, 0xff, sizeof(window));
 	memset(forward_window, 0xff, sizeof(forward_window));
 
-	rc->reserve = reserve + (p->worker_mac_policy ? S31_MAC_POLICY_MS : 0);
+	rc->reserve = reserve + s31_worker_mac_rx_ms(p) - S31_MAC_RX_MS;
 	rc->deadline = ktime_add_us(ktime_get(), S31_MAC_RX_MS * 1000);
 	if (!s31_worker_bias_time_check(p, rc->reserve + S31_MAC_RX_MS, false)) {
 		stage = "entry";
@@ -4622,7 +4650,10 @@ report:
 	dev_info(p->dev, "S31_MAC_RX_WINDOW stage=%s readback=%08x/%08x\n",
 		 stage, window[0], window[1]);
 	if (!ret && p->worker_mac_policy)
-		ret = s31_worker_mac_policy_snapshot(rc, reserve, map[0]);
+		ret = s31_worker_mac_snapshot(rc, reserve + (p->worker_mac_tx ? S31_MAC_TX_MS : 0),
+					      map[0], false);
+	if (!ret && p->worker_mac_tx)
+		ret = s31_worker_mac_snapshot(rc, reserve, map[0], true);
 	while (claimed--) {
 		if (map[claimed])
 			iounmap(map[claimed]);
@@ -7037,6 +7068,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_TX_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_POLICY_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_POLICY_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_DT))
 		return -EINVAL;
@@ -7940,7 +7975,9 @@ static int s31_start_hold_locked(struct s31_prepared_bench *p)
 	    !p->worker_master_stores) {
 		unsigned int dwell_ms = S31_RUNTIME_DWELL_MS;
 
-		if (p->worker_mac_policy)
+		if (p->worker_mac_tx)
+			dwell_ms = S31_RUNTIME_MAC_TX_DWELL_MS;
+		else if (p->worker_mac_policy)
 			dwell_ms = S31_RUNTIME_MAC_POLICY_DWELL_MS;
 		else if (p->worker_mac_rx)
 			dwell_ms = S31_RUNTIME_MAC_RX_DWELL_MS;
@@ -8574,6 +8611,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rx_dma = of_property_present(np, S31_RUNTIME_RX_DMA_DT);
 	p->worker_mac_rx = of_property_present(np, S31_RUNTIME_MAC_RX_DT);
 	p->worker_mac_policy = of_property_present(np, S31_RUNTIME_MAC_POLICY_DT);
+	p->worker_mac_tx = of_property_present(np, S31_RUNTIME_MAC_TX_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
