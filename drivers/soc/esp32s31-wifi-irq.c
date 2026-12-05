@@ -77,6 +77,7 @@
 #define S31_RUNTIME_MAC_ON_RX_STATE_DT "esp,phy-mac-on-rx-state-trial"
 #define S31_RUNTIME_MAC_ON_RX_RELOAD_DT "esp,phy-mac-on-rx-reload-trial"
 #define S31_RUNTIME_MAC_ON_RX_FORMAT_DT "esp,phy-mac-on-rx-format-prep-trial"
+#define S31_RUNTIME_MAC_ON_RX_ENABLE_DT "esp,phy-mac-on-rx-enable-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
@@ -1157,7 +1158,7 @@ struct s31_prepared_bench {
 	bool worker_mac_clock, worker_mac_rx_survey, worker_mac_on_base;
 	bool worker_mac_on_rx_analog;
 	bool worker_mac_on_rx_state, worker_mac_on_rx_reload;
-	bool worker_mac_on_rx_format;
+	bool worker_mac_on_rx_format, worker_mac_on_rx_enable;
 	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
 	struct s31_rx_pbus_journal rx_pbus;
@@ -2977,11 +2978,14 @@ static unsigned int s31_worker_mac_clock_ms(const struct s31_prepared_bench *p)
 {
 	return (p->worker_mac_clock ? S31_MAC_CLOCK_MS : 0) +
 	       (p->worker_mac_on_rx_analog ? S31_MAC_ON_RX_ANALOG_MS : 0) +
-	       (p->worker_mac_on_rx_reload ? S31_MAC_ON_RX_RELOAD_MS : 0);
+	       (p->worker_mac_on_rx_reload ? S31_MAC_ON_RX_RELOAD_MS : 0) +
+	       (p->worker_mac_on_rx_enable ? S31_MAC_ON_RX_ENABLE_MS : 0);
 }
 
 static unsigned int s31_worker_mac_clock_dwell_ms(const struct s31_prepared_bench *p)
 {
+	if (p->worker_mac_on_rx_enable)
+		return S31_RUNTIME_MAC_ON_RX_ENABLE_DWELL_MS;
 	if (p->worker_mac_on_rx_reload)
 		return S31_RUNTIME_MAC_ON_RX_RELOAD_DWELL_MS;
 	return p->worker_mac_on_rx_analog ? S31_RUNTIME_MAC_ON_RX_ANALOG_DWELL_MS :
@@ -5112,11 +5116,13 @@ struct s31_mac_reload {
 	void __iomem *regs[ARRAY_SIZE(s31_mac_reload_format_addresses)];
 	u32 format[ARRAY_SIZE(s31_mac_reload_format_addresses)];
 	unsigned int claimed, attempted, verified, polls;
-	bool format_attempted, format_verified;
+	bool format_attempted, format_verified, complete;
+	const char *enable_stage;
+	unsigned int enable_attempted, enable_verified, enable_checkpoints;
 };
 
 static bool s31_worker_mac_reload_pair(struct s31_rc_trial *rc, void __iomem *reg,
-				       u32 addr, u32 *value, bool log)
+				       u32 addr, u32 *value, bool log, const char *enable_stage)
 {
 	u32 pair[2];
 	unsigned int pass;
@@ -5128,7 +5134,10 @@ static bool s31_worker_mac_reload_pair(struct s31_rc_trial *rc, void __iomem *re
 		if (!s31_worker_mac_on_rx_live(rc))
 			return false;
 	}
-	if (log)
+	if (enable_stage)
+		dev_info(rc->p->dev, "S31_MAC_RX_ENABLE_WORD stage=%s addr=%08x pair=%08x/%08x\n",
+			 enable_stage, addr, pair[0], pair[1]);
+	else if (log)
 		dev_info(rc->p->dev, "S31_MAC_RX_RELOAD_WORD addr=%08x pair=%08x/%08x\n",
 			 addr, pair[0], pair[1]);
 	*value = pair[0];
@@ -5146,7 +5155,7 @@ static bool s31_worker_mac_reload_formats(struct s31_rc_trial *rc,
 
 		if (!s31_worker_mac_reload_pair(rc, reload->regs[i],
 						s31_mac_reload_format_addresses[i],
-						&word, initial)) {
+						&word, initial, NULL)) {
 			valid = false;
 			continue;
 		}
@@ -5175,7 +5184,8 @@ static bool s31_worker_mac_reload_guard(struct s31_rc_trial *rc, struct s31_mac_
 	       s31_worker_mac_clock_live(rc);
 }
 
-static bool s31_worker_mac_reload_desc(const u8 *cpu, u32 dma)
+static bool s31_worker_mac_reload_desc(const u8 *cpu, u32 dma,
+				       struct s31_rc_trial *rc)
 {
 	u8 fresh[S31_RX_DMA_DESC_BYTES];
 	unsigned int i, pass;
@@ -5185,7 +5195,8 @@ static bool s31_worker_mac_reload_desc(const u8 *cpu, u32 dma)
 	for (pass = 0; pass < 2; pass++) {
 		dma_rmb();
 		for (i = 0; i < sizeof(fresh); i++)
-			if (READ_ONCE(cpu[i]) != fresh[i])
+			if ((rc && !s31_worker_mac_on_rx_live(rc)) ||
+			    READ_ONCE(cpu[i]) != fresh[i])
 				return false;
 	}
 	return true;
@@ -5226,7 +5237,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 	if (!s31_worker_mac_reload_formats(rc, reload, true))
 		return -EIO;
 	*stage = "descriptors";
-	if (!s31_worker_mac_reload_desc(cpu, dma))
+	if (!s31_worker_mac_reload_desc(cpu, dma, NULL))
 		return -EIO;
 
 	for (i = 0; i < ARRAY_SIZE(stores); i++) {
@@ -5240,7 +5251,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 			    reload->format[0] != s31_mac_reload_format_baseline[0] ||
 			    reload->format_attempted ||
 			    !s31_worker_mac_reload_guard(rc, reload) ||
-			    !s31_worker_mac_reload_desc(cpu, dma) ||
+			    !s31_worker_mac_reload_desc(cpu, dma, NULL) ||
 			    !s31_worker_mac_on_rx_live(rc))
 				return -EIO;
 			reload->format_attempted = true;
@@ -5249,14 +5260,14 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 			reload->format[0] &= ~s31_mac_reload_format_masks[0];
 			writel(reload->format[0], reload->regs[0]);
 			if (!s31_worker_mac_reload_guard(rc, reload) ||
-			    !s31_worker_mac_reload_desc(cpu, dma) ||
+			    !s31_worker_mac_reload_desc(cpu, dma, NULL) ||
 			    !s31_worker_mac_on_rx_live(rc))
 				return -EIO;
 			reload->format_verified = true;
 		}
 		*stage = stores[i].stage;
 		if (!s31_worker_mac_reload_guard(rc, reload) ||
-		    !s31_worker_mac_reload_desc(cpu, dma) ||
+		    !s31_worker_mac_reload_desc(cpu, dma, NULL) ||
 		    !s31_worker_mac_on_rx_live(rc))
 			return -EIO;
 		dev_info(rc->p->dev, "S31_MAC_RX_RELOAD_STORE attempt=%u addr=%08x value=%08x\n",
@@ -5270,7 +5281,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 		}
 		expected[index] = index == S31_MAC_RELOAD_BASE ? encoding : value;
 		if (!s31_worker_mac_reload_guard(rc, reload) ||
-		    !s31_worker_mac_reload_desc(cpu, dma))
+		    !s31_worker_mac_reload_desc(cpu, dma, NULL))
 			return -EIO;
 		reload->verified++;
 	}
@@ -5293,15 +5304,93 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 		u32 word;
 
 		if (!s31_worker_mac_reload_pair(rc, joint->regs[index], result[i].addr,
-						&word, true) ||
+						&word, true, NULL) ||
 		    (index == S31_MAC_RELOAD_CTRL && word != expected[index]))
 			return -EIO;
 	}
-	if (!s31_worker_mac_reload_desc(cpu, dma) ||
+	if (!s31_worker_mac_reload_desc(cpu, dma, NULL) ||
 	    !s31_worker_mac_reload_guard(rc, reload))
 		return -EIO;
 	reload->verified++;
+	reload->complete = true;
 	*stage = "complete";
+	return 0;
+}
+
+static bool s31_worker_mac_rx_enable_checkpoint(struct s31_rc_trial *rc,
+						struct s31_mac_reload *reload,
+						const u8 *cpu, dma_addr_t dma)
+{
+	static const struct {
+		unsigned int index;
+		u32 addr;
+	} words[] = {
+		{ S31_MAC_RELOAD_CTRL, 0x20104080 },
+		{ S31_MAC_RELOAD_NEXT, 0x20104088 },
+		{ S31_MAC_RELOAD_LAST, 0x2010408c },
+		{ S31_MAC_RELOAD_EVENT, 0x20104c48 },
+	};
+	struct s31_mac_on_rx *joint = rc->joint;
+	unsigned int i;
+
+	if (!s31_worker_mac_reload_guard(rc, reload))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		unsigned int index = words[i].index;
+		u32 word;
+
+		if (!s31_worker_mac_reload_pair(rc, joint->regs[index], words[i].addr,
+						&word, false, reload->enable_stage) ||
+		    (index == S31_MAC_RELOAD_CTRL && word != joint->expected[index]))
+			return false;
+	}
+	if (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+	    !s31_worker_mac_reload_guard(rc, reload) ||
+	    !s31_worker_mac_on_rx_live(rc))
+		return false;
+	reload->enable_checkpoints++;
+	return true;
+}
+
+static int s31_worker_mac_rx_enable_trial(struct s31_rc_trial *rc,
+					  struct s31_mac_reload *reload, u32 *expected,
+					  const u8 *cpu, dma_addr_t dma, u32 encoding)
+{
+	static const char * const stages[] = { "before", "active", "after" };
+	static const u32 ctrl[] = { 0x0005b000, 0x8005b000, 0x0005b000 };
+	struct s31_mac_on_rx *joint = rc->joint;
+	unsigned int i;
+
+	reload->enable_stage = "preflight";
+	if (!reload->complete || !reload->format_verified ||
+	    reload->attempted != 4 || reload->verified != 4 ||
+	    reload->format[0] != 0x10000000 || reload->format[1] != 0x00280100 ||
+	    joint->reload_state != S31_MAC_RELOAD_CLEARED ||
+	    encoding == U32_MAX || expected[S31_MAC_RELOAD_BASE] != encoding ||
+	    expected[S31_MAC_RELOAD_CTRL] != ctrl[0])
+		return -EIO;
+
+	for (i = 0; i < ARRAY_SIZE(stages); i++) {
+		reload->enable_stage = stages[i];
+		if (!s31_worker_mac_rx_enable_checkpoint(rc, reload, cpu, dma))
+			return -EIO;
+		reload->enable_verified = i;
+		if (i == ARRAY_SIZE(stages) - 1)
+			break;
+
+		/* The inverse is allowed only after the complete active checkpoint. */
+		if (!i)
+			dma_wmb();
+		if (!s31_worker_mac_on_rx_live(rc))
+			return -EIO;
+		dev_info(rc->p->dev, "S31_MAC_RX_ENABLE_STORE attempt=%u addr=20104080 value=%08x\n",
+			 ++reload->enable_attempted, ctrl[i + 1]);
+		if (!s31_worker_mac_on_rx_live(rc))
+			return -EIO;
+		writel(ctrl[i + 1], joint->regs[S31_MAC_RELOAD_CTRL]);
+		expected[S31_MAC_RELOAD_CTRL] = ctrl[i + 1];
+	}
+	reload->enable_stage = "complete";
 	return 0;
 }
 
@@ -5406,7 +5495,8 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		}
 	}
 
-	if (p->worker_mac_on_rx_format && !p->worker_mac_on_rx_reload)
+	if ((p->worker_mac_on_rx_enable && !p->worker_mac_on_rx_format) ||
+	    (p->worker_mac_on_rx_format && !p->worker_mac_on_rx_reload))
 		goto report;
 
 	if (p->worker_mac_on_rx_reload) {
@@ -5474,12 +5564,24 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 				goto report;
 			state_observed = !!reload;
 			if (reload) {
+				ktime_t combined = rc->deadline;
+
 				rc->joint = &joint;
-				rc->deadline = min(rc->deadline,
+				rc->deadline = min(combined,
 						   ktime_add_us(ktime_get(),
 								S31_MAC_ON_RX_RELOAD_MS * 1000));
 				ret = s31_worker_mac_reload_trial(rc, reload, expected, cpu,
 								  dma, encoding, &reload_stage);
+				rc->deadline = combined;
+				if (!ret && p->worker_mac_on_rx_enable) {
+					ktime_t end = ktime_add_us(ktime_get(),
+								  S31_MAC_ON_RX_ENABLE_MS * 1000);
+
+					rc->deadline = min(combined, end);
+					ret = s31_worker_mac_rx_enable_trial(rc, reload, expected,
+									     cpu, dma, encoding);
+					rc->deadline = combined;
+				}
 				rc->joint = NULL;
 				goto report;
 			}
@@ -5499,9 +5601,18 @@ report:
 	if (p->worker_mac_on_rx_reload)
 		dev_info(p->dev,
 			 "S31_MAC_RX_RELOAD outcome=%s stage=%s attempted=%u verified=%u polls=%u rx=disabled armed=0 pinned=%u\n",
-			 ret ? "failed" : "observed", reload_stage,
+			 reload && reload->complete ? "observed" : "failed", reload_stage,
 			 reload ? reload->attempted : 0, reload ? reload->verified : 0,
 			 reload ? reload->polls : 0, !!p->mac_clock_attempted);
+	if (p->worker_mac_on_rx_enable)
+		dev_info(p->dev,
+			 "S31_MAC_RX_ENABLE outcome=%s stage=%s attempted=%u verified=%u checkpoints=%u disabled_verified=%u pinned=%u\n",
+			 ret ? "failed" : "observed",
+			 reload && reload->enable_stage ? reload->enable_stage : "d62.1",
+			 reload ? reload->enable_attempted : 0,
+			 reload ? reload->enable_verified : 0,
+			 reload ? reload->enable_checkpoints : 0,
+			 reload && reload->enable_verified == 2, !!p->mac_clock_attempted);
 	if (p->worker_mac_on_rx_state)
 		dev_info(p->dev,
 			 "S31_MAC_RX_STATE outcome=%s checkpoints=%u pairs=%u armed=0\n",
@@ -8189,6 +8300,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_ENABLE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_FORMAT_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_FORMAT_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_RELOAD_DT))
 		return -EINVAL;
@@ -9786,6 +9901,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_state = of_property_present(np, S31_RUNTIME_MAC_ON_RX_STATE_DT);
 	p->worker_mac_on_rx_reload = of_property_present(np, S31_RUNTIME_MAC_ON_RX_RELOAD_DT);
 	p->worker_mac_on_rx_format = of_property_present(np, S31_RUNTIME_MAC_ON_RX_FORMAT_DT);
+	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
