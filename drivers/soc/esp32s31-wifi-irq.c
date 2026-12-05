@@ -78,6 +78,7 @@
 #define S31_RUNTIME_MAC_ON_RX_RELOAD_DT "esp,phy-mac-on-rx-reload-trial"
 #define S31_RUNTIME_MAC_ON_RX_FORMAT_DT "esp,phy-mac-on-rx-format-prep-trial"
 #define S31_RUNTIME_MAC_ON_RX_ENABLE_DT "esp,phy-mac-on-rx-enable-trial"
+#define S31_RUNTIME_MAC_ON_RX_WINDOW_DT "esp,phy-mac-on-rx-window-trial"
 #define S31_RUNTIME_MAC_ON_TX_ISOLATION_DT "esp,phy-mac-on-tx-isolation-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
@@ -1160,6 +1161,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_analog;
 	bool worker_mac_on_rx_state, worker_mac_on_rx_reload;
 	bool worker_mac_on_rx_format, worker_mac_on_rx_enable;
+	bool worker_mac_on_rx_window;
 	bool worker_mac_on_tx_isolation;
 	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
@@ -2982,11 +2984,14 @@ static unsigned int s31_worker_mac_clock_ms(const struct s31_prepared_bench *p)
 	       (p->worker_mac_on_rx_analog ? S31_MAC_ON_RX_ANALOG_MS : 0) +
 	       (p->worker_mac_on_rx_reload ? S31_MAC_ON_RX_RELOAD_MS : 0) +
 	       (p->worker_mac_on_rx_enable ? S31_MAC_ON_RX_ENABLE_MS : 0) +
-	       (p->worker_mac_on_tx_isolation ? S31_MAC_ON_TX_ISOLATION_MS : 0);
+	       (p->worker_mac_on_tx_isolation ? S31_MAC_ON_TX_ISOLATION_MS : 0) +
+	       (p->worker_mac_on_rx_window ? S31_MAC_ON_RX_WINDOW_MS : 0);
 }
 
 static unsigned int s31_worker_mac_clock_dwell_ms(const struct s31_prepared_bench *p)
 {
+	if (p->worker_mac_on_rx_window)
+		return S31_RUNTIME_MAC_ON_RX_WINDOW_DWELL_MS;
 	if (p->worker_mac_on_tx_isolation)
 		return S31_RUNTIME_MAC_ON_TX_ISOLATION_DWELL_MS;
 	if (p->worker_mac_on_rx_enable)
@@ -3651,7 +3656,10 @@ struct s31_mac_on_rx {
 	bool agc_tracked;
 };
 
+struct s31_mac_reload;
+
 struct s31_rc_trial {
+	struct s31_mac_reload *rx_window;
 	struct s31_mac_on_rx *joint;
 	struct s31_prepared_bench *p;
 	const struct s31_tsens_state *tsens;
@@ -3693,7 +3701,6 @@ static bool s31_worker_rc_live(struct s31_prepared_bench *p, const void *context
 static bool s31_worker_mac_on_rx_live(const struct s31_rc_trial *rc);
 static bool s31_worker_mac_on_rx_guard(const struct s31_rc_trial *rc);
 static bool s31_worker_mac_rx_state(struct s31_rc_trial *rc, const char *stage);
-
 static bool s31_worker_rc_check(const struct s31_rc_trial *rc)
 {
 	return s31_worker_rc_live(rc->p, rc->tsens) &&
@@ -5136,7 +5143,7 @@ struct s31_mac_reload {
 	unsigned int tx_claimed, tx_checkpoints, tx_pairs;
 };
 
-static bool s31_worker_mac_reload_pair(struct s31_rc_trial *rc, void __iomem *reg,
+static bool s31_worker_mac_reload_pair(const struct s31_rc_trial *rc, void __iomem *reg,
 				       u32 addr, u32 *value, bool log, const char *enable_stage)
 {
 	u32 pair[2];
@@ -5159,7 +5166,7 @@ static bool s31_worker_mac_reload_pair(struct s31_rc_trial *rc, void __iomem *re
 	return pair[0] != U32_MAX && pair[0] == pair[1];
 }
 
-static bool s31_worker_mac_reload_formats(struct s31_rc_trial *rc,
+static bool s31_worker_mac_reload_formats(const struct s31_rc_trial *rc,
 					  struct s31_mac_reload *reload, bool initial)
 {
 	unsigned int i;
@@ -5448,6 +5455,242 @@ static int s31_worker_mac_rx_enable_trial(struct s31_rc_trial *rc,
 	return 0;
 }
 
+#define S31_MAC_RX_WINDOW_US	200000
+#define S31_MAC_RX_WINDOW_BYTES	128
+
+struct s31_mac_rx_window_sample {
+	u8 desc[S31_RX_DMA_DESC_BYTES];
+	u8 data[S31_RX_DMA_COUNT][S31_MAC_RX_WINDOW_BYTES];
+};
+
+struct s31_mac_rx_window {
+	struct s31_mac_rx_window_sample before, after[2];
+};
+
+static bool s31_worker_mac_rx_window_inventory(const struct s31_rc_trial *rc)
+{
+	struct s31_mac_reload *reload = rc->rx_window;
+	unsigned int i;
+
+	if (!s31_worker_mac_reload_formats(rc, reload, false))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(reload->tx_regs); i++) {
+		u32 word;
+
+		if (!s31_worker_mac_reload_pair(rc, reload->tx_regs[i],
+						s31_mac_tx_isolation_addresses[i],
+						&word, false, NULL) ||
+		    word != reload->tx_before[i])
+			return false;
+	}
+	return s31_worker_mac_on_rx_live(rc);
+}
+
+static bool s31_worker_mac_rx_window_active(struct s31_rc_trial *rc)
+{
+	struct s31_prepared_bench *p = rc->p;
+
+	return s31_worker_rc_check(rc) &&
+	       p->rx_pbus.active && p->worker_rx_clock_on &&
+	       s31_worker_rx_word_matches(p->b->fe + 0x890, 0x4080ca50) &&
+	       s31_worker_rx_word_matches(p->b->fe + 0x8a0, 0x01017e00) &&
+	       s31_worker_rx_word_matches(p->b->fe + 0x8a4, 0x00040000) &&
+	       s31_worker_mac_rx_window_inventory(rc) &&
+	       s31_worker_mac_on_rx_live(rc);
+}
+
+static bool s31_worker_mac_rx_window_observe(struct s31_rc_trial *rc, const char *phase)
+{
+	static const unsigned int indices[] = {
+		S31_MAC_RELOAD_NEXT, S31_MAC_RELOAD_LAST, S31_MAC_RELOAD_EVENT,
+	};
+	u32 words[ARRAY_SIZE(indices)];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(indices); i++)
+		if (!s31_worker_mac_reload_pair(rc, rc->joint->regs[indices[i]],
+						0, &words[i], false, NULL))
+			return false;
+	dev_info(rc->p->dev, "S31_MAC_RX_WINDOW_RAW phase=%s next=%08x last=%08x event=%08x\n",
+		 phase, words[0], words[1], words[2]);
+	return true;
+}
+
+static void s31_worker_mac_rx_window_sample(struct s31_mac_rx_window_sample *sample,
+					    const u8 *cpu)
+{
+	unsigned int i, j;
+
+	dma_rmb();
+	for (i = 0; i < sizeof(sample->desc); i++)
+		sample->desc[i] = READ_ONCE(cpu[i]);
+	for (i = 0; i < S31_RX_DMA_COUNT; i++)
+		for (j = 0; j < S31_MAC_RX_WINDOW_BYTES; j++)
+			sample->data[i][j] = READ_ONCE(cpu[S31_RX_DMA_DESC_BYTES +
+							 i * S31_RX_DMA_BUF_SIZE + j]);
+}
+
+static bool s31_worker_mac_rx_window_geometry(const struct s31_mac_rx_window *window)
+{
+	unsigned int i;
+
+	if (memcmp(&window->after[0], &window->after[1], sizeof(window->after[0])))
+		return false;
+	for (i = 0; i < S31_RX_DMA_DESC_BYTES; i += S31_RX_DMA_DESC_SIZE) {
+		const u8 *before = window->before.desc + i;
+		const u8 *after = window->after[0].desc + i;
+		u32 length = (after[1] >> 6) | (after[2] << 2) |
+			     ((after[3] & 0x0f) << 10);
+
+		/* Size occupies control bits 13:0. Buffer and next must be exact. */
+		if (after[0] != before[0] || ((after[1] ^ before[1]) & 0x3f) ||
+		    length > S31_RX_DMA_BUF_SIZE || memcmp(before + 4, after + 4, 8))
+			return false;
+	}
+	return true;
+}
+
+static unsigned int s31_worker_mac_rx_window_report(struct s31_rc_trial *rc,
+						    const struct s31_mac_rx_window *window,
+						    unsigned int *changed)
+{
+	unsigned int i, j, buffers = 0;
+
+	for (i = 0; i < S31_RX_DMA_COUNT; i++) {
+		const u8 *before = window->before.data[i];
+		const u8 *after = window->after[0].data[i];
+		unsigned int offset = i * S31_RX_DMA_DESC_SIZE;
+		unsigned int old_nonzero = 0, new_nonzero = 0;
+
+		*changed += !!memcmp(window->before.desc + offset,
+				     window->after[0].desc + offset, 4);
+		buffers += !!memcmp(before, after, S31_MAC_RX_WINDOW_BYTES);
+		for (j = 0; j < S31_MAC_RX_WINDOW_BYTES; j++) {
+			old_nonzero += !!before[j];
+			new_nonzero += !!after[j];
+		}
+		dev_info(rc->p->dev,
+			 "S31_MAC_RX_WINDOW_DESC index=%u before=%12phN after=%12phN/%12phN nonzero=%u/%u\n",
+			 i, window->before.desc + offset, window->after[0].desc + offset,
+			 window->after[1].desc + offset, old_nonzero, new_nonzero);
+		for (j = 0; j < S31_MAC_RX_WINDOW_BYTES; j += 32)
+			dev_info(rc->p->dev,
+				 "S31_MAC_RX_WINDOW_BYTES index=%u offset=%u before=%32phN after=%32phN\n",
+				 i, j, before + j, after + j);
+	}
+	return buffers;
+}
+
+static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
+						   struct s31_mac_reload *reload,
+						   struct s31_mac_rx_window *window,
+						   u32 *expected, const u8 *cpu,
+						   dma_addr_t dma, u32 encoding)
+{
+	struct s31_prepared_bench *p = rc->p;
+	struct s31_mac_on_rx *joint = rc->joint;
+	void __iomem *gate = p->b->rx_agc + S31_RX_AGC_GATE;
+	u32 *ctrl = &expected[S31_MAC_RELOAD_CTRL];
+	ktime_t combined = rc->deadline, start;
+	const char *stage = "entry";
+	const char *evidence = "unverified";
+	unsigned int pulses = 0, changed = 0, buffers = 0;
+	bool disabled = false, restored = false;
+	u32 saved_gate, enabled_gate, saved_ctrl;
+	s64 elapsed = 0;
+	int ret = -EIO;
+
+	rc->deadline = min(combined, ktime_add_us(ktime_get(), S31_MAC_ON_RX_WINDOW_MS * 1000));
+	rc->rx_window = reload;
+	if (reload->enable_attempted != 2 || reload->enable_verified != 2 ||
+	    reload->enable_checkpoints != 3 || reload->tx_checkpoints != 3 ||
+	    reload->tx_pairs != 3 * ARRAY_SIZE(reload->tx_before) ||
+	    joint->reload_state != S31_MAC_RELOAD_CLEARED || encoding == U32_MAX ||
+	    expected[S31_MAC_RELOAD_BASE] != encoding || *ctrl != 0x0005b000 ||
+	    !joint->agc_tracked || (joint->gate & ~S31_RX_AGC_DISABLE) != 0xc3c4bef5 ||
+	    joint->agc != 0x32404ffe || !s31_worker_rc_check(rc) ||
+	    !s31_worker_mac_rx_window_inventory(rc) || !s31_worker_mac_reload_desc(cpu, dma, rc))
+		goto report;
+
+	saved_gate = joint->gate;
+	enabled_gate = saved_gate & ~S31_RX_AGC_DISABLE;
+	saved_ctrl = joint->agc;
+	stage = "analog-enter";
+	if (s31_worker_rx_pbus_enter(rc) || s31_worker_rx_clock(rc, true) ||
+	    s31_worker_rx_pbus_sequence(rc, s31_rx_pbus_on, ARRAY_SIZE(s31_rx_pbus_on)) ||
+	    s31_worker_rx_agc_store(rc, gate, saved_gate, enabled_gate) ||
+	    s31_worker_rx_agc_pulse(rc, saved_ctrl, &pulses))
+		goto report;
+
+	stage = "before-enable";
+	if (!s31_worker_mac_rx_window_active(rc) ||
+	    !s31_worker_mac_rx_window_observe(rc, "before") ||
+	    !s31_worker_mac_reload_desc(cpu, dma, rc))
+		goto report;
+	s31_worker_mac_rx_window_sample(&window->before, cpu);
+	if (!s31_worker_mac_reload_desc(window->before.desc, dma, rc))
+		goto report;
+	dev_info(p->dev, "S31_MAC_RX_WINDOW_ACTIVE fe=4080ca50 pa=01017e00/00040000 clk1=001be7ff\n");
+
+	dma_wmb();
+	if (!s31_worker_mac_rx_window_active(rc))
+		goto report;
+	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=1 addr=20104080 value=8005b000\n");
+	if (!s31_worker_mac_on_rx_live(rc))
+		goto report;
+	writel(0x8005b000, joint->regs[S31_MAC_RELOAD_CTRL]);
+	*ctrl = 0x8005b000;
+	start = ktime_get();
+	stage = "after-enable";
+	if (!s31_worker_mac_rx_window_active(rc))
+		goto report;
+
+	stage = "before-disable";
+	usleep_range(S31_MAC_RX_WINDOW_US, S31_MAC_RX_WINDOW_US + 1000);
+	if (!s31_worker_mac_rx_window_active(rc))
+		goto report;
+	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=2 addr=20104080 value=0005b000\n");
+	if (!s31_worker_mac_on_rx_live(rc))
+		goto report;
+	writel(0x0005b000, joint->regs[S31_MAC_RELOAD_CTRL]);
+	*ctrl = 0x0005b000;
+	elapsed = ktime_us_delta(ktime_get(), start);
+	stage = "after-disable";
+	if (!s31_worker_mac_rx_window_active(rc))
+		goto report;
+	disabled = true;
+
+	stage = "snapshot";
+	if (!s31_worker_mac_rx_window_observe(rc, "after") ||
+	    !s31_worker_mac_rx_window_active(rc))
+		goto report;
+	s31_worker_mac_rx_window_sample(&window->after[0], cpu);
+	s31_worker_mac_rx_window_sample(&window->after[1], cpu);
+	if (!s31_worker_mac_rx_window_geometry(window) || !s31_worker_mac_rx_window_active(rc))
+		goto report;
+
+	stage = "analog-inverse";
+	if (s31_worker_rx_agc_store(rc, gate, enabled_gate, saved_gate) ||
+	    s31_worker_rx_pbus_sequence(rc, s31_rx_pbus_off, ARRAY_SIZE(s31_rx_pbus_off)) ||
+	    s31_worker_rx_clock(rc, false) || s31_worker_rx_pbus_exit(rc) ||
+	    p->rx_pbus.commands != ARRAY_SIZE(s31_rx_pbus_on) + ARRAY_SIZE(s31_rx_pbus_off) ||
+	    !s31_worker_rc_check(rc) || !s31_worker_mac_rx_window_inventory(rc))
+		goto report;
+	restored = true;
+	buffers = s31_worker_mac_rx_window_report(rc, window, &changed);
+	evidence = changed || buffers ? "raw-candidate" : "no-frame-evidence";
+	stage = "complete";
+	ret = 0;
+report:
+	dev_info(p->dev,
+		 "S31_MAC_RX_WINDOW outcome=%s stage=%s evidence=%s changed_ctrl=%u changed_buffers=%u hold_us=%u elapsed_us=%lld disabled_verified=%u analog_restored=%u pinned=%u\n",
+		 ret ? "failed" : "observed", stage, evidence, changed, buffers,
+		 S31_MAC_RX_WINDOW_US, elapsed, disabled, restored, !!p->mac_clock_attempted);
+	rc->rx_window = NULL;
+	rc->deadline = combined;
+	return ret;
+}
+
 static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 				     void __iomem *rx, void __iomem *rx_window,
 				     void __iomem *event, bool pin, const u8 *cpu, dma_addr_t dma)
@@ -5456,6 +5699,7 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 	struct s31_mac_clock_sample samples[ARRAY_SIZE(s31_mac_clock_words)];
 	struct s31_mac_on_sample *base_samples = NULL;
 	struct s31_mac_reload *reload = NULL;
+	struct s31_mac_rx_window *window = NULL;
 	void __iomem *regs[S31_MAC_ON_WORDS] = {};
 	void __iomem *state_regs[ARRAY_SIZE(s31_mac_rx_state_addresses)] = {};
 	unsigned int state_claimed = 0;
@@ -5472,7 +5716,7 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 	bool survey_started = false, base_restored = false, state_observed = false;
 	const char *reload_stage = "entry";
 	const char *tx_stage = "d63";
-	int ret = -EIO;
+	int window_ret = 0, ret = -EIO;
 
 	/* Keep D58 checkpoints out of the constrained kernel stack. */
 	if (p->worker_mac_on_base) {
@@ -5550,7 +5794,8 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		}
 	}
 
-	if ((p->worker_mac_on_tx_isolation && !p->worker_mac_on_rx_enable) ||
+	if ((p->worker_mac_on_rx_window && !p->worker_mac_on_tx_isolation) ||
+	    (p->worker_mac_on_tx_isolation && !p->worker_mac_on_rx_enable) ||
 	    (p->worker_mac_on_rx_enable && !p->worker_mac_on_rx_format) ||
 	    (p->worker_mac_on_rx_format && !p->worker_mac_on_rx_reload))
 		goto report;
@@ -5593,6 +5838,12 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 				goto report;
 		}
 		reload->tx_stage = "d63";
+	}
+
+	if (p->worker_mac_on_rx_window) {
+		window = kcalloc(1, sizeof(*window), GFP_KERNEL);
+		if (!window)
+			goto report;
 	}
 
 	for (phase = 0; phase < ARRAY_SIZE(s31_mac_clock_words); phase++) {
@@ -5699,6 +5950,20 @@ report:
 			 reload && reload->tx_stage ? reload->tx_stage : tx_stage,
 			 reload ? reload->tx_checkpoints : 0, reload ? reload->tx_pairs : 0,
 			 !!p->mac_clock_attempted);
+	if (p->worker_mac_on_rx_window) {
+		if (!ret && window) {
+			rc->joint = &joint;
+			window_ret = s31_worker_mac_rx_window_trial(rc, reload, window,
+								    expected, cpu, dma, encoding);
+			rc->joint = NULL;
+		} else {
+			dev_info(p->dev,
+				 "S31_MAC_RX_WINDOW outcome=skipped stage=prerequisite pinned=%u\n",
+				 !!p->mac_clock_attempted);
+		}
+	}
+	kfree(window);
+
 	if (p->worker_mac_on_rx_state)
 		dev_info(p->dev,
 			 "S31_MAC_RX_STATE outcome=%s checkpoints=%u pairs=%u armed=0\n",
@@ -5750,6 +6015,8 @@ report:
 			dev_info(p->dev, "S31_MAC_CLOCK_WORD phase=%u addr=%08x pair=%08x/%08x\n",
 				 i, addresses[j], samples[i].words[j][0], samples[i].words[j][1]);
 	}
+	if (window_ret)
+		ret = window_ret;
 	dev_info(p->dev,
 		 "S31_MAC_CLOCK_RESET_REQUIRED generation=%llu outcome=%s attempted=%u verified=%u restored=%u cac_changed=%u\n",
 		 p->runtime->session.lease.live.generation, ret ? "failed" : "observed",
@@ -8393,6 +8660,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_WINDOW_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_TX_ISOLATION_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_TX_ISOLATION_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_ENABLE_DT))
 		return -EINVAL;
@@ -9999,6 +10270,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_reload = of_property_present(np, S31_RUNTIME_MAC_ON_RX_RELOAD_DT);
 	p->worker_mac_on_rx_format = of_property_present(np, S31_RUNTIME_MAC_ON_RX_FORMAT_DT);
 	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
+	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
 	p->worker_mac_on_tx_isolation = of_property_present(np, S31_RUNTIME_MAC_ON_TX_ISOLATION_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
