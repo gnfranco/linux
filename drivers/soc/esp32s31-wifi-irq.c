@@ -78,6 +78,7 @@
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
 #define S31_RUNTIME_MAC_POLICY_DT "esp,phy-mac-policy-observe"
 #define S31_RUNTIME_MAC_TX_DT "esp,phy-mac-tx-observe"
+#define S31_RUNTIME_MAC_RX_SURVEY_DT "esp,phy-mac-rx-survey"
 #define S31_RUNTIME_MAC_CLOCK_DT "esp,phy-mac-clock-trial"
 #define S31_RUNTIME_MAC_RESPONSE_DT "esp,phy-mac-response-observe"
 #define S31_RUNTIME_MAC_RX_DT "esp,phy-mac-rx-prep"
@@ -1146,7 +1147,7 @@ struct s31_prepared_bench {
 	bool worker_mac_policy;
 	bool worker_mac_tx;
 	bool worker_mac_response;
-	bool worker_mac_clock;
+	bool worker_mac_clock, worker_mac_rx_survey;
 	unsigned int mac_clock_attempted, mac_clock_verified;
 	struct s31_rx_pbus_journal rx_pbus;
 	bool worker_rx_clock_on;
@@ -4647,18 +4648,58 @@ static int s31_worker_mac_clock_sample(struct s31_rc_trial *rc, void __iomem **r
 	return cac_changed ? -EAGAIN : 0;
 }
 
+/*
+ * Fourth context high words and filter, RX end/list address, and
+ * production sniffer controls. Cached S31 HAL reads each as a word.
+ */
+static const u32 s31_mac_rx_survey_addresses[] = {
+	0x2010401c, 0x20104078, 0x201040e4, 0x201040a8,
+	0x20104c40, 0x201040fc, 0x20104100, 0x20104108, 0x20104c70,
+};
+
+#define S31_MAC_RX_SURVEY_WORDS ARRAY_SIZE(s31_mac_rx_survey_addresses)
+
+static bool s31_worker_mac_rx_survey(struct s31_rc_trial *rc, void __iomem **regs,
+				     u32 pairs[][2])
+{
+	unsigned int i, pass;
+	bool stable = true;
+
+	for (i = 0; i < S31_MAC_RX_SURVEY_WORDS; i++) {
+		for (pass = 0; pass < 2; pass++) {
+			if (!s31_worker_mac_clock_live(rc))
+				return false;
+			pairs[i][pass] = readl(regs[S31_MAC_CLOCK_WORDS + i]);
+		}
+		if (pairs[i][0] == U32_MAX || pairs[i][0] != pairs[i][1])
+			stable = false;
+	}
+	return s31_worker_mac_clock_guard(rc) && stable;
+}
+
 static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
-				     void __iomem *rx, bool pin)
+				     void __iomem *rx, void __iomem *rx_window, bool pin)
 {
 	struct s31_prepared_bench *p = rc->p;
 	struct s31_mac_clock_sample samples[ARRAY_SIZE(s31_mac_clock_words)];
-	void __iomem *regs[S31_MAC_CLOCK_WORDS] = {};
-	u32 addresses[S31_MAC_CLOCK_WORDS], expected[S31_MAC_CLOCK_WORDS];
+	void __iomem *regs[S31_MAC_CLOCK_WORDS + S31_MAC_RX_SURVEY_WORDS] = {};
+	unsigned int count = S31_MAC_CLOCK_WORDS;
+	u32 survey[S31_MAC_RX_SURVEY_WORDS][2];
+	u32 addresses[ARRAY_SIZE(regs)], expected[S31_MAC_CLOCK_WORDS];
 	unsigned int i, phase = 0, sampled = 0, claimed = 0;
-	bool cac_changed = false, cac_observed = false;
+	bool cac_changed = false, cac_observed = false, survey_ok = false;
+	bool survey_started = false;
 	int ret = -EIO;
 
 	memset(samples, 0xff, sizeof(samples));
+	memset(survey, 0xff, sizeof(survey));
+	if (p->worker_mac_rx_survey) {
+		memcpy(addresses + count, s31_mac_rx_survey_addresses,
+		       sizeof(s31_mac_rx_survey_addresses));
+		/* c70 is already exclusively claimed by the D52 address window. */
+		count += S31_MAC_RX_SURVEY_WORDS - 1;
+		regs[count] = rx_window + 2 * sizeof(u32);
+	}
 	memcpy(addresses + S31_MAC_CLOCK_RX_WORDS, s31_mac_tx_addresses,
 	       sizeof(s31_mac_tx_addresses));
 	memcpy(addresses + S31_MAC_CLOCK_RX_WORDS + ARRAY_SIZE(s31_mac_tx_addresses),
@@ -4680,7 +4721,7 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		addresses[i] = 0x20104080 + i * sizeof(u32);
 		regs[i] = rx + i * sizeof(u32);
 	}
-	for (i = S31_MAC_CLOCK_RX_WORDS; i < S31_MAC_CLOCK_WORDS; i++) {
+	for (i = S31_MAC_CLOCK_RX_WORDS; i < count; i++) {
 		if (!request_mem_region(addresses[i], sizeof(u32), dev_name(p->dev)))
 			goto report;
 		claimed++;
@@ -4713,11 +4754,24 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 			goto report;
 		}
 		p->mac_clock_verified = phase;
+		if (phase == 2 && cac_observed && p->worker_mac_rx_survey) {
+			survey_started = true;
+			survey_ok = s31_worker_mac_rx_survey(rc, regs, survey);
+		}
 	}
 	/* MAC and DAC clocks remain off; claims and DMA stay pinned until reset. */
-	ret = cac_observed ? 0 : -EIO;
+	ret = cac_observed && (!p->worker_mac_rx_survey || survey_ok) ? 0 : -EIO;
 
 report:
+	if (p->worker_mac_rx_survey) {
+		for (i = 0; survey_started && i < S31_MAC_RX_SURVEY_WORDS; i++)
+			dev_info(p->dev,
+				 "S31_MAC_RX_SURVEY_WORD addr=%08x pair=%08x/%08x stable=%u\n",
+				 s31_mac_rx_survey_addresses[i], survey[i][0], survey[i][1],
+				 survey[i][0] != U32_MAX && survey[i][0] == survey[i][1]);
+		dev_info(p->dev, "S31_MAC_RX_SURVEY outcome=%s\n",
+			 !survey_started ? "skipped" : survey_ok ? "stable" : "failed");
+	}
 	for (i = 0; i < sampled; i++) {
 		unsigned int j;
 
@@ -4925,7 +4979,7 @@ report:
 		ret = s31_worker_mac_snapshot(rc, reserve + clock_ms, map[0],
 					      S31_MAC_SNAPSHOT_RESPONSE);
 	if (!ret && p->worker_mac_clock) {
-		ret = s31_worker_mac_clock_trial(rc, reserve, map[0], *pin);
+		ret = s31_worker_mac_clock_trial(rc, reserve, map[0], map[1], *pin);
 		if (p->mac_clock_attempted)
 			*pin = true;
 	}
@@ -7344,6 +7398,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_SURVEY_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_CLOCK_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_CLOCK_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_RESPONSE_DT))
 		return -EINVAL;
@@ -8902,6 +8960,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_tx = of_property_present(np, S31_RUNTIME_MAC_TX_DT);
 	p->worker_mac_response = of_property_present(np, S31_RUNTIME_MAC_RESPONSE_DT);
 	p->worker_mac_clock = of_property_present(np, S31_RUNTIME_MAC_CLOCK_DT);
+	p->worker_mac_rx_survey = of_property_present(np, S31_RUNTIME_MAC_RX_SURVEY_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
