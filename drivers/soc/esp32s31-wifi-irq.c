@@ -73,6 +73,7 @@
 #define S31_RUNTIME_TSENS_DAC_DT "esp,phy-tsens-dac-trial"
 #define S31_RUNTIME_RFPLL_DT "esp,phy-rfpll-chgp-trial"
 #define S31_RUNTIME_RFPLL_FREQ_DT "esp,phy-rfpll-freq-trial"
+#define S31_RUNTIME_RFPLL_CH7_DT "esp,phy-rfpll-channel7-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
@@ -1141,6 +1142,7 @@ struct s31_prepared_bench {
 	bool worker_filter;
 	bool worker_rfpll;
 	bool worker_rfpll_freq;
+	bool worker_rfpll_ch7;
 	bool worker_post_cap;
 	bool worker_sar2_xtal;
 	bool worker_rx_bootstrap;
@@ -3842,6 +3844,9 @@ static int s31_worker_rfpll_store(struct s31_rc_trial *rc, u8 reg, u8 value, u8 
 #define S31_FREQ_CHANNEL	6
 #define S31_FREQ_MHZ		2437
 #define S31_FREQ_WORD		0x189dddd
+#define S31_FREQ_CH7_CHANNEL	7
+#define S31_FREQ_CH7_MHZ	2442
+#define S31_FREQ_CH7_WORD	0x18b3333
 /* Leave time for guarded selector restoration after polling and readback. */
 #define S31_FREQ_RESTORE_US	500000
 
@@ -5725,10 +5730,12 @@ report:
 
 static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 {
-	static const u8 sdm_bytes[] = { S31_FREQ_WORD >> 19,
-					(S31_FREQ_WORD >> 11) & 0xff,
-					(S31_FREQ_WORD >> 3) & 0xff, S31_FREQ_WORD & 7 };
 	struct s31_prepared_bench *p = rc->p;
+	const u32 word = p->worker_rfpll_ch7 ? S31_FREQ_CH7_WORD : S31_FREQ_WORD;
+	const u8 sdm_bytes[] = { word >> 19, (word >> 11) & 0xff,
+				 (word >> 3) & 0xff, word & 7 };
+	const unsigned int channel = p->worker_rfpll_ch7 ? S31_FREQ_CH7_CHANNEL : S31_FREQ_CHANNEL;
+	const unsigned int mhz = p->worker_rfpll_ch7 ? S31_FREQ_CH7_MHZ : S31_FREQ_MHZ;
 	u32 *expected = rc->expected;
 	ktime_t start = ktime_get();
 	ktime_t deadline = ktime_add_us(start, S31_RFPLL_FREQ_MS * 1000);
@@ -5749,6 +5756,7 @@ static int s31_worker_rfpll_frequency(struct s31_rc_trial *rc, u64 reserve)
 	p->freq_ana_phase = stage;
 	p->freq_ana_boundary = "entry";
 	if (!p->worker_rfpll_freq || !p->worker_rfpll ||
+	    (p->worker_rfpll_ch7 && !p->worker_mac_on_rx_analog) ||
 	    (p->xtal & S31_LP_XTAL_MHZ) != 40 ||
 	    !s31_worker_bias_time_check(p, rc->reserve + S31_RFPLL_FREQ_MS, false) ||
 	    expected[S31_ANA_OBS_CFG] != S31_TSENS_DAC_SELECTOR ||
@@ -5883,8 +5891,8 @@ report:
 	}
 	dev_info(p->dev,
 		 "S31_RFPLL_FREQ_RESET_REQUIRED generation=%llu outcome=%s stage=%s channel=%u mhz=%u word=%07x programmed=%u baseline=%02x polls=%u first=%02x last=%02x status=%*phN low_to_high=%u done=%u sdm_reads=%u sdm=%*phN cap_reads=%u cap5=%02x cap7=%02x cap12=%02x commands=%u route=%08x selector=%08x ana_observed=%08x ana_verified=%08x\n",
-		 p->runtime->session.lease.live.generation, outcome, stage, S31_FREQ_CHANNEL,
-		 S31_FREQ_MHZ, S31_FREQ_WORD, programmed, baseline, polls, status[0],
+		 p->runtime->session.lease.live.generation, outcome, stage, channel,
+		 mhz, word, programmed, baseline, polls, status[0],
 		 polls ? status[polls - 1] : 0, (int)polls, status, edge, done, sdm_reads,
 		 (int)ARRAY_SIZE(sdm), sdm, cap_reads, cap5, cap7, cap12, rc->commands,
 		 expected[S31_ANA_OBS_ROUTE], expected[S31_ANA_OBS_CFG],
@@ -7806,6 +7814,11 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_RFPLL_CH7_DT) &&
+	    (!of_property_present(dev->of_node, S31_RUNTIME_RFPLL_FREQ_DT) ||
+	     !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_ANALOG_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_ANALOG_DT) &&
 	    (!of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_BASE_DT) ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_RX_ANALOG_DT) ||
@@ -9367,6 +9380,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rc = of_property_present(np, S31_RUNTIME_RC_DT);
 	p->worker_rfpll = of_property_present(np, S31_RUNTIME_RFPLL_DT);
 	p->worker_rfpll_freq = of_property_present(np, S31_RUNTIME_RFPLL_FREQ_DT);
+	p->worker_rfpll_ch7 = of_property_present(np, S31_RUNTIME_RFPLL_CH7_DT);
 	p->worker_post_cap = of_property_present(np, S31_RUNTIME_POST_CAP_DT);
 	p->worker_sar2_xtal = of_property_present(np, S31_RUNTIME_SAR2_XTAL_DT);
 	p->worker_rx_bootstrap = of_property_present(np, S31_RUNTIME_RX_BOOTSTRAP_DT);
