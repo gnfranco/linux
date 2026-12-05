@@ -78,6 +78,7 @@
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
 #define S31_RUNTIME_MAC_POLICY_DT "esp,phy-mac-policy-observe"
 #define S31_RUNTIME_MAC_TX_DT "esp,phy-mac-tx-observe"
+#define S31_RUNTIME_MAC_ON_BASE_DT "esp,phy-mac-on-base-trial"
 #define S31_RUNTIME_MAC_RX_SURVEY_DT "esp,phy-mac-rx-survey"
 #define S31_RUNTIME_MAC_CLOCK_DT "esp,phy-mac-clock-trial"
 #define S31_RUNTIME_MAC_RESPONSE_DT "esp,phy-mac-response-observe"
@@ -1147,7 +1148,8 @@ struct s31_prepared_bench {
 	bool worker_mac_policy;
 	bool worker_mac_tx;
 	bool worker_mac_response;
-	bool worker_mac_clock, worker_mac_rx_survey;
+	bool worker_mac_clock, worker_mac_rx_survey, worker_mac_on_base;
+	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
 	struct s31_rx_pbus_journal rx_pbus;
 	bool worker_rx_clock_on;
@@ -4677,20 +4679,152 @@ static bool s31_worker_mac_rx_survey(struct s31_rc_trial *rc, void __iomem **reg
 	return s31_worker_mac_clock_guard(rc) && stable;
 }
 
+/* D57 measured clock-on survey and D52 window/event baseline. */
+static const u32 s31_mac_on_survey_expected[] = {
+	0, 0, 0x0001e7c0, 0, 0, 0x87800000, 0x87800000, 0x87800000,
+	S31_MAC_RX_WINDOW_HI,
+};
+
+static const u32 s31_mac_on_extra_addresses[] = {
+	0x20104c68, 0x20104c6c, 0x20104c48,
+};
+
+static const u32 s31_mac_on_extra_expected[] = { 0x0007ffff, 0, 0 };
+
+enum s31_mac_on_stage {
+	S31_MAC_ON_BEFORE_FORWARD,
+	S31_MAC_ON_AFTER_FORWARD,
+	S31_MAC_ON_BEFORE_INVERSE,
+	S31_MAC_ON_AFTER_INVERSE,
+	S31_MAC_ON_STAGES,
+};
+
+struct s31_mac_on_sample {
+	u32 clock[2];
+	u32 pairs[S31_MAC_CLOCK_WORDS + S31_MAC_RX_SURVEY_WORDS +
+		  ARRAY_SIZE(s31_mac_on_extra_expected)][2];
+	unsigned int sampled;
+	bool descriptors_checked, descriptors_match;
+};
+
+static bool s31_worker_mac_on_sample(struct s31_rc_trial *rc, void __iomem **regs,
+				     struct s31_mac_on_sample *sample, const u32 *expected,
+				     const u8 *cpu, u32 dma, bool forward, u32 *raw_base)
+{
+	struct s31_prepared_bench *p = rc->p;
+	u8 desc[2][S31_RX_DMA_DESC_BYTES], fresh[S31_RX_DMA_DESC_BYTES];
+	unsigned int i, pass;
+
+	memset(sample->pairs, 0xff, sizeof(sample->pairs));
+	if (p->mac_clock_attempted != 2 || p->mac_clock_verified != 2 ||
+	    !s31_worker_mac_clock_guard(rc))
+		return false;
+
+	for (pass = 0; pass < 2; pass++) {
+		if (!s31_worker_mac_clock_live(rc))
+			return false;
+		sample->clock[pass] = readl(p->sys + S31_MODEM_CLK_CONF1);
+		if (sample->clock[pass] != s31_mac_clock_words[2])
+			return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(sample->pairs); i++) {
+		u32 *pair = sample->pairs[i];
+
+		sample->sampled = i + 1;
+		for (pass = 0; pass < 2; pass++) {
+			if (!s31_worker_mac_clock_live(rc))
+				return false;
+			pair[pass] = readl(regs[i]);
+		}
+		if (pair[0] != pair[1])
+			return false;
+		if (i == S31_MAC_RX_BASE / sizeof(u32) && forward) {
+			if (pair[0] != dma &&
+			    (dma != S31_MAC_RX_D51_DMA || pair[0] != S31_MAC_RX_D51_BASE))
+				return false;
+			*raw_base = pair[0];
+		} else if (pair[0] != expected[i]) {
+			return false;
+		}
+	}
+
+	if (!s31_rx_dma_build(fresh, dma, dma + S31_RX_DMA_DESC_BYTES))
+		return false;
+	dma_rmb();
+	for (pass = 0; pass < ARRAY_SIZE(desc); pass++)
+		for (i = 0; i < sizeof(fresh); i++)
+			desc[pass][i] = READ_ONCE(cpu[i]);
+	sample->descriptors_checked = true;
+	sample->descriptors_match = !memcmp(desc[0], fresh, sizeof(fresh)) &&
+				    !memcmp(desc[1], fresh, sizeof(fresh));
+	return sample->descriptors_match && s31_worker_mac_clock_guard(rc);
+}
+
+static bool s31_worker_mac_on_base(struct s31_rc_trial *rc, void __iomem **regs,
+				   struct s31_mac_on_sample *samples, u32 *expected,
+				   const u8 *cpu, dma_addr_t dma, u32 *encoding)
+{
+	struct s31_prepared_bench *p = rc->p;
+	const unsigned int base = S31_MAC_RX_BASE / sizeof(u32);
+	u32 raw_base;
+
+	if (!cpu || !s31_rx_dma_range(dma, S31_RX_DMA_BYTES) ||
+	    (dma & GENMASK(31, 20)) != S31_MAC_RX_WINDOW_HI ||
+	    p->mac_on_base_attempted || p->mac_on_base_verified ||
+	    !s31_worker_mac_on_sample(rc, regs, &samples[S31_MAC_ON_BEFORE_FORWARD],
+				      expected, cpu, dma, false, &raw_base))
+		return false;
+
+	dma_wmb();
+	if (!s31_worker_mac_clock_guard(rc))
+		return false;
+	p->mac_on_base_attempted = 1;
+	writel(dma, regs[base]);
+	if (!s31_worker_mac_on_sample(rc, regs, &samples[S31_MAC_ON_AFTER_FORWARD],
+				      expected, cpu, dma, true, &raw_base))
+		return false;
+	p->mac_on_base_verified = 1;
+	*encoding = raw_base;
+
+	expected[base] = raw_base;
+	if (!s31_worker_mac_on_sample(rc, regs, &samples[S31_MAC_ON_BEFORE_INVERSE],
+				      expected, cpu, dma, false, &raw_base))
+		return false;
+	expected[base] = s31_mac_clock_rx_expected[base];
+	p->mac_on_base_attempted = 2;
+	writel(expected[base], regs[base]);
+	if (!s31_worker_mac_on_sample(rc, regs, &samples[S31_MAC_ON_AFTER_INVERSE],
+				      expected, cpu, dma, false, &raw_base))
+		return false;
+	p->mac_on_base_verified = 2;
+	return true;
+}
+
 static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
-				     void __iomem *rx, void __iomem *rx_window, bool pin)
+				     void __iomem *rx, void __iomem *rx_window,
+				     void __iomem *event, bool pin, const u8 *cpu, dma_addr_t dma)
 {
 	struct s31_prepared_bench *p = rc->p;
 	struct s31_mac_clock_sample samples[ARRAY_SIZE(s31_mac_clock_words)];
-	void __iomem *regs[S31_MAC_CLOCK_WORDS + S31_MAC_RX_SURVEY_WORDS] = {};
+	struct s31_mac_on_sample *base_samples = NULL;
+	void __iomem *regs[S31_MAC_CLOCK_WORDS + S31_MAC_RX_SURVEY_WORDS +
+			   ARRAY_SIZE(s31_mac_on_extra_expected)] = {};
 	unsigned int count = S31_MAC_CLOCK_WORDS;
 	u32 survey[S31_MAC_RX_SURVEY_WORDS][2];
-	u32 addresses[ARRAY_SIZE(regs)], expected[S31_MAC_CLOCK_WORDS];
+	u32 addresses[ARRAY_SIZE(regs)], expected[ARRAY_SIZE(regs)];
+	u32 encoding = U32_MAX;
 	unsigned int i, phase = 0, sampled = 0, claimed = 0;
 	bool cac_changed = false, cac_observed = false, survey_ok = false;
-	bool survey_started = false;
+	bool survey_started = false, base_restored = false;
 	int ret = -EIO;
 
+	/* Keep D58 checkpoints out of the constrained kernel stack. */
+	if (p->worker_mac_on_base) {
+		base_samples = kcalloc(S31_MAC_ON_STAGES, sizeof(*base_samples),
+				       GFP_KERNEL);
+		if (!base_samples)
+			return -ENOMEM;
+	}
 	memset(samples, 0xff, sizeof(samples));
 	memset(survey, 0xff, sizeof(survey));
 	if (p->worker_mac_rx_survey) {
@@ -4699,6 +4833,21 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		/* c70 is already exclusively claimed by the D52 address window. */
 		count += S31_MAC_RX_SURVEY_WORDS - 1;
 		regs[count] = rx_window + 2 * sizeof(u32);
+	}
+	if (p->worker_mac_on_base) {
+		unsigned int extra = S31_MAC_CLOCK_WORDS + S31_MAC_RX_SURVEY_WORDS;
+
+		if (!p->worker_mac_rx_survey)
+			goto report;
+		regs[extra] = rx_window;
+		regs[extra + 1] = rx_window + sizeof(u32);
+		regs[extra + 2] = event;
+		memcpy(addresses + extra, s31_mac_on_extra_addresses,
+		       sizeof(s31_mac_on_extra_addresses));
+		memcpy(expected + extra, s31_mac_on_extra_expected,
+		       sizeof(s31_mac_on_extra_expected));
+		memcpy(expected + S31_MAC_CLOCK_WORDS, s31_mac_on_survey_expected,
+		       sizeof(s31_mac_on_survey_expected));
 	}
 	memcpy(addresses + S31_MAC_CLOCK_RX_WORDS, s31_mac_tx_addresses,
 	       sizeof(s31_mac_tx_addresses));
@@ -4758,11 +4907,47 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 			survey_started = true;
 			survey_ok = s31_worker_mac_rx_survey(rc, regs, survey);
 		}
+		if (phase == 2 && p->worker_mac_on_base) {
+			if (!cac_observed || !survey_ok)
+				goto report;
+			for (i = 0; i < S31_MAC_RX_SURVEY_WORDS; i++)
+				if (survey[i][0] != s31_mac_on_survey_expected[i])
+					goto report;
+			base_restored = s31_worker_mac_on_base(rc, regs, base_samples,
+							       expected, cpu, dma, &encoding);
+			if (!base_restored)
+				goto report;
+		}
 	}
 	/* MAC and DAC clocks remain off; claims and DMA stay pinned until reset. */
 	ret = cac_observed && (!p->worker_mac_rx_survey || survey_ok) ? 0 : -EIO;
 
 report:
+	if (p->worker_mac_on_base) {
+		for (i = 0; i < p->mac_on_base_attempted; i++)
+			dev_info(p->dev, "S31_MAC_ON_BASE_STORE attempt=%u addr=20104084 value=%08x\n",
+				 i + 1, i ? s31_mac_clock_rx_expected[1] : (u32)dma);
+		for (i = 0; i < S31_MAC_ON_STAGES; i++) {
+			unsigned int j;
+
+			dev_info(p->dev, "S31_MAC_ON_BASE_CLOCK stage=%u pair=%08x/%08x\n",
+				 i, base_samples[i].clock[0], base_samples[i].clock[1]);
+			for (j = 0; j < base_samples[i].sampled; j++)
+				dev_info(p->dev,
+					 "S31_MAC_ON_BASE_WORD stage=%u addr=%08x pair=%08x/%08x\n",
+					 i, addresses[j], base_samples[i].pairs[j][0],
+					 base_samples[i].pairs[j][1]);
+			dev_info(p->dev, "S31_MAC_ON_BASE_DESC stage=%u checked=%u match=%u\n",
+				 i, base_samples[i].descriptors_checked,
+				 base_samples[i].descriptors_match);
+		}
+		dev_info(p->dev,
+			 "S31_MAC_ON_BASE outcome=%s attempted=%u verified=%u encoding=%s raw=%08x armed=0\n",
+			 ret ? "failed" : "restored",
+			 p->mac_on_base_attempted, p->mac_on_base_verified,
+			 encoding == U32_MAX ? "unverified" :
+			 encoding == dma ? "exact" : "d51-observed", encoding);
+	}
 	if (p->worker_mac_rx_survey) {
 		for (i = 0; survey_started && i < S31_MAC_RX_SURVEY_WORDS; i++)
 			dev_info(p->dev,
@@ -4797,11 +4982,12 @@ report:
 		if (!p->mac_clock_attempted)
 			release_mem_region(addresses[i], sizeof(u32));
 	}
+	kfree(base_samples);
 	return ret;
 }
 
 static int s31_worker_mac_rx_trial(struct s31_rc_trial *rc, u64 reserve,
-				   u32 dma, bool *pin)
+				   dma_addr_t dma, const u8 *cpu, bool *pin)
 {
 	static const struct {
 		resource_size_t base, size;
@@ -4979,7 +5165,8 @@ report:
 		ret = s31_worker_mac_snapshot(rc, reserve + clock_ms, map[0],
 					      S31_MAC_SNAPSHOT_RESPONSE);
 	if (!ret && p->worker_mac_clock) {
-		ret = s31_worker_mac_clock_trial(rc, reserve, map[0], map[1], *pin);
+		ret = s31_worker_mac_clock_trial(rc, reserve, map[0], map[1], map[2],
+						 *pin, cpu, dma);
 		if (p->mac_clock_attempted)
 			*pin = true;
 	}
@@ -5038,7 +5225,7 @@ static int s31_worker_rx_dma_trial(struct s31_rc_trial *rc, u64 reserve)
 		dev_info(owner, "S31_RX_MAC_SNAPSHOT deferred: MAC/BB-disabled guard does not qualify MAC MMIO access\n");
 	ret = s31_worker_rx_observe(rc, reserve + s31_worker_mac_rx_ms(rc->p));
 	if (!ret && rc->p->worker_mac_rx)
-		ret = s31_worker_mac_rx_trial(rc, reserve, dma, &pin);
+		ret = s31_worker_mac_rx_trial(rc, reserve, dma, cpu, &pin);
 free:
 	/* Keep the global pool allocation out of circulation until reboot. */
 	if (pin)
@@ -7398,6 +7585,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_BASE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_SURVEY_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_SURVEY_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_CLOCK_DT))
 		return -EINVAL;
@@ -8961,6 +9152,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_response = of_property_present(np, S31_RUNTIME_MAC_RESPONSE_DT);
 	p->worker_mac_clock = of_property_present(np, S31_RUNTIME_MAC_CLOCK_DT);
 	p->worker_mac_rx_survey = of_property_present(np, S31_RUNTIME_MAC_RX_SURVEY_DT);
+	p->worker_mac_on_base = of_property_present(np, S31_RUNTIME_MAC_ON_BASE_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
