@@ -74,6 +74,7 @@
 #define S31_RUNTIME_RFPLL_DT "esp,phy-rfpll-chgp-trial"
 #define S31_RUNTIME_RFPLL_FREQ_DT "esp,phy-rfpll-freq-trial"
 #define S31_RUNTIME_RFPLL_CH7_DT "esp,phy-rfpll-channel7-trial"
+#define S31_RUNTIME_MAC_ON_RX_STATE_DT "esp,phy-mac-on-rx-state-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
 #define S31_RUNTIME_RX_ANALOG_DT "esp,phy-rx-analog-trial"
@@ -1153,6 +1154,7 @@ struct s31_prepared_bench {
 	bool worker_mac_response;
 	bool worker_mac_clock, worker_mac_rx_survey, worker_mac_on_base;
 	bool worker_mac_on_rx_analog;
+	bool worker_mac_on_rx_state;
 	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
 	struct s31_rx_pbus_journal rx_pbus;
@@ -3618,7 +3620,8 @@ static bool s31_tsens_state_matches(void __iomem *base, const struct s31_tsens_s
 }
 
 struct s31_mac_on_rx {
-	void __iomem **regs;
+	void __iomem **regs, **state_regs;
+	unsigned int state_checkpoints, state_pairs;
 	const u32 *expected;
 	unsigned int guard_checks;
 	u32 clock, ctrl, base;
@@ -3667,6 +3670,7 @@ static bool s31_worker_rc_live(struct s31_prepared_bench *p, const void *context
 
 static bool s31_worker_mac_on_rx_live(const struct s31_rc_trial *rc);
 static bool s31_worker_mac_on_rx_guard(const struct s31_rc_trial *rc);
+static bool s31_worker_mac_rx_state(struct s31_rc_trial *rc, const char *stage);
 
 static bool s31_worker_rc_check(const struct s31_rc_trial *rc)
 {
@@ -4404,6 +4408,9 @@ static int s31_worker_rx_observe(struct s31_rc_trial *rc, u64 reserve)
 	if (p->worker_rx_analog) {
 		if (s31_worker_rx_raw_sample(rc, "before"))
 			goto report;
+		if (rc->joint && p->worker_mac_on_rx_state &&
+		    !s31_worker_mac_rx_state(rc, stage))
+			goto report;
 		stage = "pbus-enter";
 		if (s31_worker_rx_pbus_enter(rc))
 			goto report;
@@ -4459,6 +4466,9 @@ static int s31_worker_rx_observe(struct s31_rc_trial *rc, u64 reserve)
 			goto report;
 		if (rc->joint)
 			s31_worker_mac_on_rx_check_log(rc, stage);
+		if (rc->joint && p->worker_mac_on_rx_state &&
+		    !s31_worker_mac_rx_state(rc, stage))
+			goto report;
 		if (++samples == 1)
 			usleep_range(hold, hold + 1000);
 	}
@@ -4501,8 +4511,11 @@ report:
 			     pulse != 2 || samples != 2 || p->rx_pbus.active ||
 			     p->worker_rx_clock_on))
 			ret = -EIO;
-		if (!ret)
+		if (!ret) {
 			s31_worker_mac_on_rx_check_log(rc, stage);
+			if (p->worker_mac_on_rx_state && !s31_worker_mac_rx_state(rc, stage))
+				ret = -EIO;
+		}
 		dev_info(p->dev,
 			 "S31_MAC_ON_RX outcome=%s stage=%s commands=%u clocks=%u gates=%u pulses=%u samples=%u guard_checks=%u armed=0\n",
 			 ret ? "failed" : "restored", stage, p->rx_pbus.commands,
@@ -5003,10 +5016,40 @@ static bool s31_worker_mac_on_rx_guard(const struct s31_rc_trial *rc)
 	return true;
 }
 
-static int s31_worker_mac_on_rx_trial(struct s31_rc_trial *rc, void __iomem **regs,
-				      const u32 *expected)
+/* Exact word loads in the cached HAL RX end-info and trigger-flow getters. */
+static const u32 s31_mac_rx_state_addresses[] = {
+	0x20104e30, 0x20104e34, 0x201043bc, 0x201043b8, 0x201043b4, 0x20104cb4,
+};
+
+static bool s31_worker_mac_rx_state(struct s31_rc_trial *rc, const char *stage)
 {
-	struct s31_mac_on_rx joint = { .regs = regs, .expected = expected };
+	struct s31_mac_on_rx *joint = rc->joint;
+	unsigned int i, pass;
+
+	for (i = 0; i < ARRAY_SIZE(s31_mac_rx_state_addresses); i++) {
+		u32 pair[2];
+		bool guarded;
+
+		if (!s31_worker_rc_check(rc))
+			return false;
+		for (pass = 0; pass < ARRAY_SIZE(pair); pass++) {
+			if (!s31_worker_mac_on_rx_live(rc))
+				return false;
+			pair[pass] = readl(joint->state_regs[i]);
+		}
+		guarded = s31_worker_rc_check(rc);
+		dev_info(rc->p->dev, "S31_MAC_RX_STATE_WORD stage=%s addr=%08x pair=%08x/%08x\n",
+			 stage, s31_mac_rx_state_addresses[i], pair[0], pair[1]);
+		if (!guarded || pair[0] == U32_MAX || pair[0] != pair[1])
+			return false;
+		joint->state_pairs++;
+	}
+	joint->state_checkpoints++;
+	return true;
+}
+
+static int s31_worker_mac_on_rx_trial(struct s31_rc_trial *rc, struct s31_mac_on_rx *joint)
+{
 	ktime_t combined = rc->deadline;
 	ktime_t deadline = ktime_add_us(ktime_get(), S31_MAC_ON_RX_ANALOG_MS * 1000);
 	u64 reserve = rc->reserve;
@@ -5015,7 +5058,7 @@ static int s31_worker_mac_on_rx_trial(struct s31_rc_trial *rc, void __iomem **re
 	if (rc->joint)
 		return -EIO;
 	rc->deadline = min(deadline, combined);
-	rc->joint = &joint;
+	rc->joint = joint;
 	ret = s31_worker_rx_observe(rc, reserve);
 	rc->joint = NULL;
 	rc->deadline = combined;
@@ -5031,10 +5074,15 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 	struct s31_mac_clock_sample samples[ARRAY_SIZE(s31_mac_clock_words)];
 	struct s31_mac_on_sample *base_samples = NULL;
 	void __iomem *regs[S31_MAC_ON_WORDS] = {};
+	void __iomem *state_regs[ARRAY_SIZE(s31_mac_rx_state_addresses)] = {};
+	unsigned int state_claimed = 0;
 	unsigned int count = S31_MAC_CLOCK_WORDS;
 	unsigned int clock_ms = s31_worker_mac_clock_ms(p);
 	u32 survey[S31_MAC_RX_SURVEY_WORDS][2];
 	u32 addresses[ARRAY_SIZE(regs)], expected[ARRAY_SIZE(regs)];
+	struct s31_mac_on_rx joint = {
+		.regs = regs, .expected = expected, .state_regs = state_regs,
+	};
 	u32 encoding = U32_MAX;
 	unsigned int i, phase = 0, sampled = 0, claimed = 0;
 	bool cac_changed = false, cac_observed = false, survey_ok = false;
@@ -5102,6 +5150,21 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 			goto report;
 	}
 
+	if (p->worker_mac_on_rx_state) {
+		if (!p->worker_rfpll_ch7 || !p->worker_mac_on_rx_analog)
+			goto report;
+		for (i = 0; i < ARRAY_SIZE(state_regs); i++) {
+			u32 addr = s31_mac_rx_state_addresses[i];
+
+			if (!request_mem_region(addr, sizeof(u32), dev_name(p->dev)))
+				goto report;
+			state_claimed++;
+			state_regs[i] = ioremap(addr, sizeof(u32));
+			if (!state_regs[i])
+				goto report;
+		}
+	}
+
 	for (phase = 0; phase < ARRAY_SIZE(s31_mac_clock_words); phase++) {
 		int check;
 
@@ -5141,7 +5204,7 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 			if (!base_restored)
 				goto report;
 			if (p->worker_mac_on_rx_analog &&
-			    s31_worker_mac_on_rx_trial(rc, regs, expected))
+			    s31_worker_mac_on_rx_trial(rc, &joint))
 				goto report;
 		}
 	}
@@ -5149,6 +5212,10 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 	ret = cac_observed && (!p->worker_mac_rx_survey || survey_ok) ? 0 : -EIO;
 
 report:
+	if (p->worker_mac_on_rx_state)
+		dev_info(p->dev,
+			 "S31_MAC_RX_STATE outcome=%s checkpoints=%u pairs=%u armed=0\n",
+			 ret ? "failed" : "observed", joint.state_checkpoints, joint.state_pairs);
 	if (p->worker_mac_on_base) {
 		for (i = 0; i < p->mac_on_base_attempted; i++)
 			dev_info(p->dev, "S31_MAC_ON_BASE_STORE attempt=%u addr=20104084 value=%08x\n",
@@ -5201,6 +5268,13 @@ report:
 		 p->mac_clock_attempted, p->mac_clock_verified, 0, cac_changed);
 	/* Never restore the DAC clock in this terminal profile. */
 	/* Keep claims through reset on an uncertain store or endpoint. */
+	while (state_claimed) {
+		i = --state_claimed;
+		if (state_regs[i])
+			iounmap(state_regs[i]);
+		if (!p->mac_clock_attempted)
+			release_mem_region(s31_mac_rx_state_addresses[i], sizeof(u32));
+	}
 	while (claimed) {
 		i = S31_MAC_CLOCK_RX_WORDS + --claimed;
 		if (regs[i])
@@ -7814,6 +7888,11 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_STATE_DT) &&
+	    (!of_property_present(dev->of_node, S31_RUNTIME_RFPLL_CH7_DT) ||
+	     !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_ANALOG_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_RFPLL_CH7_DT) &&
 	    (!of_property_present(dev->of_node, S31_RUNTIME_RFPLL_FREQ_DT) ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_ANALOG_DT)))
@@ -9395,6 +9474,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_rx_survey = of_property_present(np, S31_RUNTIME_MAC_RX_SURVEY_DT);
 	p->worker_mac_on_base = of_property_present(np, S31_RUNTIME_MAC_ON_BASE_DT);
 	p->worker_mac_on_rx_analog = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ANALOG_DT);
+	p->worker_mac_on_rx_state = of_property_present(np, S31_RUNTIME_MAC_ON_RX_STATE_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
 	p->worker_filter = of_property_present(np, S31_RUNTIME_FILTER_DT);
