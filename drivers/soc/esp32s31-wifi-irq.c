@@ -79,6 +79,7 @@
 #define S31_RUNTIME_MAC_ON_RX_FORMAT_DT "esp,phy-mac-on-rx-format-prep-trial"
 #define S31_RUNTIME_MAC_ON_RX_ENABLE_DT "esp,phy-mac-on-rx-enable-trial"
 #define S31_RUNTIME_MAC_ON_RX_WINDOW_DT "esp,phy-mac-on-rx-window-trial"
+#define S31_RUNTIME_MAC_ON_RX_SNIFFER_DT "esp,phy-mac-on-rx-sniffer-trial"
 #define S31_RUNTIME_MAC_ON_RX_RELEASE_DT "esp,phy-mac-on-rx-release-trial"
 #define S31_RUNTIME_MAC_ON_TX_ISOLATION_DT "esp,phy-mac-on-tx-isolation-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
@@ -1164,6 +1165,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_format, worker_mac_on_rx_enable;
 	bool worker_mac_on_rx_window;
 	bool worker_mac_on_rx_release;
+	bool worker_mac_on_rx_sniffer;
 	bool worker_mac_on_tx_isolation;
 	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
@@ -4837,8 +4839,11 @@ static int s31_worker_mac_clock_sample(struct s31_rc_trial *rc, void __iomem **r
  * Fourth context high words and filter, RX end/list address, and
  * production sniffer controls. Cached S31 HAL reads each as a word.
  */
+#define S31_MAC_RX_POLICY_ADDR		0x201040e4
+#define S31_MAC_RX_POLICY_BASELINE	0x0001e7c0
+
 static const u32 s31_mac_rx_survey_addresses[] = {
-	0x2010401c, 0x20104078, 0x201040e4, 0x201040a8,
+	0x2010401c, 0x20104078, S31_MAC_RX_POLICY_ADDR, 0x201040a8,
 	0x20104c40, 0x201040fc, 0x20104100, 0x20104108, 0x20104c70,
 };
 
@@ -4864,7 +4869,7 @@ static bool s31_worker_mac_rx_survey(struct s31_rc_trial *rc, void __iomem **reg
 
 /* D57 measured clock-on survey and D52 window/event baseline. */
 static const u32 s31_mac_on_survey_expected[] = {
-	0, 0, 0x0001e7c0, 0, 0, 0x87800000, 0x87800000, 0x87800000,
+	0, 0, S31_MAC_RX_POLICY_BASELINE, 0, 0, 0x87800000, 0x87800000, 0x87800000,
 	S31_MAC_RX_WINDOW_HI,
 };
 
@@ -4893,6 +4898,7 @@ enum s31_mac_reload_index {
 	S31_MAC_RELOAD_WINDOW = S31_MAC_CLOCK_WORDS + S31_MAC_RX_SURVEY_WORDS,
 	S31_MAC_RELOAD_SIZE,
 	S31_MAC_RELOAD_EVENT,
+	S31_MAC_RX_POLICY = S31_MAC_CLOCK_WORDS + 2,
 };
 
 #define S31_MAC_RELOAD_CMD	BIT(0)
@@ -5537,6 +5543,70 @@ static noinline int s31_worker_mac_rx_release(struct s31_rc_trial *rc, bool rele
 	return 0;
 }
 
+/*
+ * D67 follows the changed words in hal_sniffer_enable, then reverses them.
+ * Bits 0..3 already read zero. The SDK disable routine would set them.
+ */
+static noinline int s31_worker_mac_rx_sniffer(struct s31_rc_trial *rc, u32 *expected,
+					      const u8 *cpu, dma_addr_t dma, u32 baseline,
+					      bool install)
+{
+	const u32 words[] = { baseline, 0x0003e7c0, 0x0003e6c0, 0x0003e440 };
+	struct s31_mac_on_rx *joint = rc->joint;
+	struct s31_mac_on_rx proposed = *joint;
+	void __iomem *reg = joint->regs[S31_MAC_RX_POLICY];
+	u32 proposed_words[S31_MAC_ON_WORDS];
+	unsigned int i;
+	u32 readback;
+	bool guarded;
+
+	if (baseline != S31_MAC_RX_POLICY_BASELINE ||
+	    expected[S31_MAC_RELOAD_CTRL] != 0x0005b000)
+		return -EIO;
+
+	proposed.expected = proposed_words;
+	for (i = 0; i < ARRAY_SIZE(words) - 1; i++) {
+		unsigned int index = install ? i : ARRAY_SIZE(words) - 1 - i;
+		unsigned int attempt = i + (install ? 1 : ARRAY_SIZE(words));
+		u32 old = words[index];
+		u32 next = words[install ? index + 1 : index - 1];
+
+		if (expected[S31_MAC_RX_POLICY] != old ||
+		    !s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF))
+			return -EIO;
+		dev_info(rc->p->dev,
+			 "S31_MAC_RX_SNIFFER_STORE attempt=%u addr=201040e4 from=%08x to=%08x\n",
+			 attempt, old, next);
+		if (!s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF) ||
+		    (install && (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+				 !ktime_before(ktime_add_us(ktime_get(),
+							    S31_MAC_RX_WINDOW_US + 1000),
+					       rc->deadline))) ||
+		    !s31_worker_mac_on_rx_live(rc))
+			return -EIO;
+		writel(next, reg);
+		if (!s31_worker_mac_reload_pair(rc, reg, S31_MAC_RX_POLICY_ADDR,
+						&readback, false, NULL) || readback != next)
+			return -EIO;
+
+		/* Check the full guard against the proposed word before publishing it. */
+		memcpy(proposed_words, expected, sizeof(proposed_words));
+		proposed_words[S31_MAC_RX_POLICY] = next;
+		proposed.guard_checks = joint->guard_checks;
+		rc->joint = &proposed;
+		guarded = s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF);
+		rc->joint = joint;
+		if (!guarded)
+			return -EIO;
+		joint->guard_checks = proposed.guard_checks;
+		expected[S31_MAC_RX_POLICY] = next;
+		dev_info(rc->p->dev,
+			 "S31_MAC_RX_SNIFFER_VERIFIED attempt=%u addr=201040e4 pair=%08x/%08x\n",
+			 attempt, readback, readback);
+	}
+	return 0;
+}
+
 static bool s31_worker_mac_rx_window_observe(struct s31_rc_trial *rc, const char *phase)
 {
 	static const unsigned int indices[] = {
@@ -5634,7 +5704,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	const char *evidence = "unverified";
 	unsigned int pulses = 0, changed = 0, buffers = 0;
 	bool disabled = false, restored = false;
-	u32 saved_gate, enabled_gate, saved_ctrl;
+	u32 saved_gate, enabled_gate, saved_ctrl, saved_policy;
 	u32 fe = S31_MAC_RX_FE_FORCED_OFF;
 	s64 elapsed = 0;
 	int ret = -EIO;
@@ -5651,6 +5721,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	    !s31_worker_mac_rx_window_inventory(rc) || !s31_worker_mac_reload_desc(cpu, dma, rc))
 		goto report;
 
+	saved_policy = expected[S31_MAC_RX_POLICY];
 	saved_gate = joint->gate;
 	enabled_gate = saved_gate & ~S31_RX_AGC_DISABLE;
 	saved_ctrl = joint->agc;
@@ -5672,6 +5743,11 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_ACTIVE fe=4080ca50 pa=01017e00/00040000 clk1=001be7ff\n");
 
 	dma_wmb();
+	if (p->worker_mac_on_rx_sniffer) {
+		stage = "sniffer-install";
+		if (s31_worker_mac_rx_sniffer(rc, expected, cpu, dma, saved_policy, true))
+			goto report;
+	}
 	if (p->worker_mac_on_rx_release) {
 		stage = "fe-release";
 		if (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
@@ -5720,6 +5796,12 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		if (s31_worker_mac_rx_release(rc, false))
 			goto report;
 		fe = S31_MAC_RX_FE_FORCED_OFF;
+	}
+
+	if (p->worker_mac_on_rx_sniffer) {
+		stage = "sniffer-restore";
+		if (s31_worker_mac_rx_sniffer(rc, expected, cpu, dma, saved_policy, false))
+			goto report;
 	}
 
 	stage = "snapshot";
@@ -5856,7 +5938,8 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		}
 	}
 
-	if ((p->worker_mac_on_rx_release && !p->worker_mac_on_rx_window) ||
+	if ((p->worker_mac_on_rx_sniffer && !p->worker_mac_on_rx_release) ||
+	    (p->worker_mac_on_rx_release && !p->worker_mac_on_rx_window) ||
 	    (p->worker_mac_on_rx_window && !p->worker_mac_on_tx_isolation) ||
 	    (p->worker_mac_on_tx_isolation && !p->worker_mac_on_rx_enable) ||
 	    (p->worker_mac_on_rx_enable && !p->worker_mac_on_rx_format) ||
@@ -8723,6 +8806,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_SNIFFER_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_RELEASE_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_RELEASE_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_WINDOW_DT))
 		return -EINVAL;
@@ -10338,6 +10425,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_format = of_property_present(np, S31_RUNTIME_MAC_ON_RX_FORMAT_DT);
 	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
 	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
+	p->worker_mac_on_rx_sniffer = of_property_present(np, S31_RUNTIME_MAC_ON_RX_SNIFFER_DT);
 	p->worker_mac_on_rx_release = of_property_present(np, S31_RUNTIME_MAC_ON_RX_RELEASE_DT);
 	p->worker_mac_on_tx_isolation = of_property_present(np, S31_RUNTIME_MAC_ON_TX_ISOLATION_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
