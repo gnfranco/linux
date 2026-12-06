@@ -81,6 +81,7 @@
 #define S31_RUNTIME_MAC_ON_RX_WINDOW_DT "esp,phy-mac-on-rx-window-trial"
 #define S31_RUNTIME_MAC_ON_RX_SNIFFER_DT "esp,phy-mac-on-rx-sniffer-trial"
 #define S31_RUNTIME_MAC_ON_RX_COEX_DT "esp,phy-mac-on-rx-coex-clock-trial"
+#define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
 #define S31_RUNTIME_MAC_ON_RX_PHY_SNAPSHOT_DT "esp,phy-mac-on-rx-phy-snapshot-trial"
 #define S31_RUNTIME_MAC_ON_RX_RELEASE_DT "esp,phy-mac-on-rx-release-trial"
 #define S31_RUNTIME_MAC_ON_TX_ISOLATION_DT "esp,phy-mac-on-tx-isolation-trial"
@@ -1170,6 +1171,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_sniffer;
 	bool worker_mac_on_rx_coex, mac_rx_coex_on;
 	bool worker_mac_on_rx_phy_snapshot;
+	bool worker_mac_on_rx_lp_route;
 	bool worker_mac_on_tx_isolation;
 	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
@@ -1194,6 +1196,7 @@ struct s31_prepared_bench {
 	u32 ctrl, xtal, pmu_clk, pmu_power, ana_power_expected;
 };
 
+#define S31_LPCON_WIFI_LP_CLK_CONF	0x0c
 #define S31_LPCON_CLK_CONF	0x18
 #define S31_LPCON_CLK_BASE	BIT(2)
 #define S31_LPCON_CLK_COEX	BIT(1)
@@ -5507,6 +5510,9 @@ struct s31_rx_phy_snapshot {
 	const char *reason;
 	u32 valid;
 	u32 words[S31_RX_PHY_WORDS];
+	u32 lp_route;
+	const char *lp_route_reason;
+	bool lp_route_valid;
 };
 
 struct s31_mac_rx_window {
@@ -5562,10 +5568,34 @@ static void s31_rx_phy_read(struct s31_rx_phy_snapshot *sample, void __iomem *ba
 	}
 }
 
+static bool s31_rx_lp_route_guard(struct s31_rc_trial *rc, u32 fe)
+{
+	return ktime_before(ktime_get(), rc->deadline) &&
+	       s31_worker_mac_rx_window_active(rc, fe) &&
+	       s31_worker_bias_time_check(rc->p, rc->reserve, false) &&
+	       ktime_before(ktime_get(), rc->deadline);
+}
+
+static void s31_rx_lp_route_capture(struct s31_rc_trial *rc,
+				    struct s31_rx_phy_snapshot *sample, u32 fe)
+{
+	sample->lp_route_reason = "guard";
+	if (sample->words[S31_RX_PHY_LPCON_CLK] != S31_LPCON_CLK_BASE ||
+	    !s31_rx_lp_route_guard(rc, fe))
+		return;
+
+	sample->lp_route = readl(rc->p->lp + S31_LPCON_WIFI_LP_CLK_CONF);
+	if (!s31_rx_lp_route_guard(rc, fe))
+		return;
+
+	sample->lp_route_valid = sample->lp_route != U32_MAX;
+	sample->lp_route_reason = sample->lp_route_valid ? "ok" : "invalid-word";
+}
+
 /* Call only at an existing successful window guard, under the worker mutex. */
-static noinline void s31_rx_phy_capture(const struct s31_rc_trial *rc,
+static noinline void s31_rx_phy_capture(struct s31_rc_trial *rc,
 					struct s31_rx_phy_snapshot *sample,
-					enum s31_rx_phy_phase phase)
+					enum s31_rx_phy_phase phase, u32 fe)
 {
 	struct s31_prepared_bench *p = rc->p;
 	u32 ctrl = phase == S31_RX_PHY_PRE ? 0x0005b000 : 0x8005b000;
@@ -5606,6 +5636,9 @@ static noinline void s31_rx_phy_capture(const struct s31_rc_trial *rc,
 			ana_first);
 	sample->reason = sample->valid == GENMASK(S31_RX_PHY_WORDS - 1, 0) ?
 			 "ok" : "invalid-word";
+	if (p->worker_mac_on_rx_lp_route &&
+	    sample->valid == GENMASK(S31_RX_PHY_WORDS - 1, 0))
+		s31_rx_lp_route_capture(rc, sample, fe);
 }
 
 static noinline void s31_rx_phy_report(const struct s31_rc_trial *rc,
@@ -5624,6 +5657,12 @@ static noinline void s31_rx_phy_report(const struct s31_rc_trial *rc,
 			 (s64)s->timestamp, s->valid, s->reason ?: "not-reached",
 			 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8],
 			 w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16]);
+		if (rc->p->worker_mac_on_rx_lp_route)
+			dev_info(rc->p->dev,
+				 "S31_RX_LP_ROUTE v=1 generation=%llu attempt=1 phase=%s ns=%lld addr=2010f00c valid=%u reason=%s raw=%08x\n",
+				 rc->p->runtime->session.lease.live.generation, phases[i],
+				 (s64)s->timestamp, s->lp_route_valid,
+				 s->lp_route_reason ?: "snapshot", s->lp_route);
 	}
 }
 
@@ -5927,7 +5966,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	if (!s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 	if (p->worker_mac_on_rx_phy_snapshot)
-		s31_rx_phy_capture(rc, &window->phy[S31_RX_PHY_PRE], S31_RX_PHY_PRE);
+		s31_rx_phy_capture(rc, &window->phy[S31_RX_PHY_PRE], S31_RX_PHY_PRE, fe);
 	if (p->worker_mac_on_rx_coex &&
 	    !s31_rx_phy_coex_sample(&window->phy[S31_RX_PHY_PRE], S31_LPCON_CLK_BASE)) {
 		stage = "coex-pre";
@@ -5985,7 +6024,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		goto report;
 
 	if (p->worker_mac_on_rx_phy_snapshot)
-		s31_rx_phy_capture(rc, &window->phy[S31_RX_PHY_POST_RX], S31_RX_PHY_POST_RX);
+		s31_rx_phy_capture(rc, &window->phy[S31_RX_PHY_POST_RX], S31_RX_PHY_POST_RX, fe);
 
 	if (p->worker_mac_on_rx_coex &&
 	    !s31_rx_phy_coex_sample(&window->phy[S31_RX_PHY_POST_RX],
@@ -6000,7 +6039,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		goto report;
 	if (p->worker_mac_on_rx_phy_snapshot)
 		s31_rx_phy_capture(rc, &window->phy[S31_RX_PHY_POST_WINDOW],
-				   S31_RX_PHY_POST_WINDOW);
+				   S31_RX_PHY_POST_WINDOW, fe);
 	if (p->worker_mac_on_rx_coex)
 		coex_samples_ok = s31_rx_phy_coex_sample(&window->phy[S31_RX_PHY_POST_WINDOW],
 							 S31_LPCON_CLK_BASE | S31_LPCON_CLK_COEX);
@@ -9057,6 +9096,11 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT) &&
+	    (!of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_PHY_SNAPSHOT_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_COEX_DT)))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_COEX_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_PHY_SNAPSHOT_DT))
 		return -EINVAL;
@@ -10686,6 +10730,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
 	p->worker_mac_on_rx_sniffer = of_property_present(np, S31_RUNTIME_MAC_ON_RX_SNIFFER_DT);
 	p->worker_mac_on_rx_coex = of_property_present(np, S31_RUNTIME_MAC_ON_RX_COEX_DT);
+	p->worker_mac_on_rx_lp_route = of_property_present(np, S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT);
 	p->worker_mac_on_rx_phy_snapshot =
 		of_property_present(np, S31_RUNTIME_MAC_ON_RX_PHY_SNAPSHOT_DT);
 	p->worker_mac_on_rx_release = of_property_present(np, S31_RUNTIME_MAC_ON_RX_RELEASE_DT);
