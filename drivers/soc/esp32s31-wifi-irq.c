@@ -79,6 +79,7 @@
 #define S31_RUNTIME_MAC_ON_RX_FORMAT_DT "esp,phy-mac-on-rx-format-prep-trial"
 #define S31_RUNTIME_MAC_ON_RX_ENABLE_DT "esp,phy-mac-on-rx-enable-trial"
 #define S31_RUNTIME_MAC_ON_RX_WINDOW_DT "esp,phy-mac-on-rx-window-trial"
+#define S31_RUNTIME_MAC_ON_RX_RELEASE_DT "esp,phy-mac-on-rx-release-trial"
 #define S31_RUNTIME_MAC_ON_TX_ISOLATION_DT "esp,phy-mac-on-tx-isolation-trial"
 #define S31_RUNTIME_SAR2_XTAL_DT "esp,phy-sar2-xtal-prep-trial"
 #define S31_RUNTIME_RX_BOOTSTRAP_DT "esp,phy-rx-bootstrap-trial"
@@ -1162,6 +1163,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_state, worker_mac_on_rx_reload;
 	bool worker_mac_on_rx_format, worker_mac_on_rx_enable;
 	bool worker_mac_on_rx_window;
+	bool worker_mac_on_rx_release;
 	bool worker_mac_on_tx_isolation;
 	unsigned int mac_on_base_attempted, mac_on_base_verified;
 	unsigned int mac_clock_attempted, mac_clock_verified;
@@ -5457,6 +5459,8 @@ static int s31_worker_mac_rx_enable_trial(struct s31_rc_trial *rc,
 
 #define S31_MAC_RX_WINDOW_US	200000
 #define S31_MAC_RX_WINDOW_BYTES	128
+#define S31_MAC_RX_FE_FORCED_OFF	0x4080ca50
+#define S31_MAC_RX_FE_RELEASED	0x4080c850
 
 struct s31_mac_rx_window_sample {
 	u8 desc[S31_RX_DMA_DESC_BYTES];
@@ -5486,17 +5490,51 @@ static bool s31_worker_mac_rx_window_inventory(const struct s31_rc_trial *rc)
 	return s31_worker_mac_on_rx_live(rc);
 }
 
-static bool s31_worker_mac_rx_window_active(struct s31_rc_trial *rc)
+static bool s31_worker_mac_rx_window_active(struct s31_rc_trial *rc, u32 fe)
 {
 	struct s31_prepared_bench *p = rc->p;
 
 	return s31_worker_rc_check(rc) &&
 	       p->rx_pbus.active && p->worker_rx_clock_on &&
-	       s31_worker_rx_word_matches(p->b->fe + 0x890, 0x4080ca50) &&
+	       s31_worker_rx_word_matches(p->b->fe + 0x890, fe) &&
 	       s31_worker_rx_word_matches(p->b->fe + 0x8a0, 0x01017e00) &&
 	       s31_worker_rx_word_matches(p->b->fe + 0x8a4, 0x00040000) &&
 	       s31_worker_mac_rx_window_inventory(rc) &&
 	       s31_worker_mac_on_rx_live(rc);
+}
+
+/*
+ * D66 changes only FE[9:8], with MAC RX disabled at both edges.
+ * Publish the exact new journal expectation only after paired readback.
+ * Any failure is terminal in the caller, including a failed readback.
+ */
+static noinline int s31_worker_mac_rx_release(struct s31_rc_trial *rc, bool release)
+{
+	struct s31_prepared_bench *p = rc->p;
+	void __iomem *addr = p->b->fe + 0x890;
+	u32 old = release ? S31_MAC_RX_FE_FORCED_OFF : S31_MAC_RX_FE_RELEASED;
+	u32 next = release ? S31_MAC_RX_FE_RELEASED : S31_MAC_RX_FE_FORCED_OFF;
+	const char *edge = release ? "release" : "restore";
+
+	if (!p->worker_mac_on_rx_release || !p->worker_mac_on_rx_window ||
+	    !rc->rx_window || rc->joint->expected[S31_MAC_RELOAD_CTRL] != 0x0005b000 ||
+	    p->rx_pbus.status != old ||
+	    !s31_worker_mac_rx_window_active(rc, old))
+		return -EIO;
+
+	dev_info(p->dev, "S31_MAC_RX_RELEASE_STORE edge=%s from=%08x to=%08x\n",
+		 edge, old, next);
+	if (!s31_worker_mac_rx_window_active(rc, old) ||
+	    !s31_worker_rx_word_matches(addr, old) || !s31_worker_mac_on_rx_live(rc))
+		return -EIO;
+	writel(next, addr);
+	if (!s31_worker_rx_word_matches(addr, next))
+		return -EIO;
+	p->rx_pbus.status = next;
+	if (!s31_worker_mac_rx_window_active(rc, next))
+		return -EIO;
+	dev_info(p->dev, "S31_MAC_RX_RELEASE_VERIFIED edge=%s fe=%08x\n", edge, next);
+	return 0;
 }
 
 static bool s31_worker_mac_rx_window_observe(struct s31_rc_trial *rc, const char *phase)
@@ -5597,6 +5635,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	unsigned int pulses = 0, changed = 0, buffers = 0;
 	bool disabled = false, restored = false;
 	u32 saved_gate, enabled_gate, saved_ctrl;
+	u32 fe = S31_MAC_RX_FE_FORCED_OFF;
 	s64 elapsed = 0;
 	int ret = -EIO;
 
@@ -5623,7 +5662,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		goto report;
 
 	stage = "before-enable";
-	if (!s31_worker_mac_rx_window_active(rc) ||
+	if (!s31_worker_mac_rx_window_active(rc, fe) ||
 	    !s31_worker_mac_rx_window_observe(rc, "before") ||
 	    !s31_worker_mac_reload_desc(cpu, dma, rc))
 		goto report;
@@ -5633,40 +5672,63 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_ACTIVE fe=4080ca50 pa=01017e00/00040000 clk1=001be7ff\n");
 
 	dma_wmb();
-	if (!s31_worker_mac_rx_window_active(rc))
+	if (p->worker_mac_on_rx_release) {
+		stage = "fe-release";
+		if (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+		    !ktime_before(ktime_add_us(ktime_get(), S31_MAC_RX_WINDOW_US + 1000),
+				  rc->deadline) ||
+		    s31_worker_mac_rx_release(rc, true))
+			goto report;
+		fe = S31_MAC_RX_FE_RELEASED;
+		stage = "before-enable";
+	}
+	if (!s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=1 addr=20104080 value=8005b000\n");
-	if (!s31_worker_mac_on_rx_live(rc))
+	if ((p->worker_mac_on_rx_release &&
+	     (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+	      !s31_worker_mac_rx_window_active(rc, fe) ||
+	      !ktime_before(ktime_add_us(ktime_get(), S31_MAC_RX_WINDOW_US + 1000),
+			    rc->deadline))) ||
+	    !s31_worker_mac_on_rx_live(rc))
 		goto report;
 	writel(0x8005b000, joint->regs[S31_MAC_RELOAD_CTRL]);
 	*ctrl = 0x8005b000;
 	start = ktime_get();
 	stage = "after-enable";
-	if (!s31_worker_mac_rx_window_active(rc))
+	if (!s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 
 	stage = "before-disable";
 	usleep_range(S31_MAC_RX_WINDOW_US, S31_MAC_RX_WINDOW_US + 1000);
-	if (!s31_worker_mac_rx_window_active(rc))
+	if (!s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=2 addr=20104080 value=0005b000\n");
-	if (!s31_worker_mac_on_rx_live(rc))
+	if ((p->worker_mac_on_rx_release && !s31_worker_mac_rx_window_active(rc, fe)) ||
+	    !s31_worker_mac_on_rx_live(rc))
 		goto report;
 	writel(0x0005b000, joint->regs[S31_MAC_RELOAD_CTRL]);
 	*ctrl = 0x0005b000;
 	elapsed = ktime_us_delta(ktime_get(), start);
 	stage = "after-disable";
-	if (!s31_worker_mac_rx_window_active(rc))
+	if (!s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 	disabled = true;
 
+	if (p->worker_mac_on_rx_release) {
+		stage = "fe-restore";
+		if (s31_worker_mac_rx_release(rc, false))
+			goto report;
+		fe = S31_MAC_RX_FE_FORCED_OFF;
+	}
+
 	stage = "snapshot";
 	if (!s31_worker_mac_rx_window_observe(rc, "after") ||
-	    !s31_worker_mac_rx_window_active(rc))
+	    !s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 	s31_worker_mac_rx_window_sample(&window->after[0], cpu);
 	s31_worker_mac_rx_window_sample(&window->after[1], cpu);
-	if (!s31_worker_mac_rx_window_geometry(window) || !s31_worker_mac_rx_window_active(rc))
+	if (!s31_worker_mac_rx_window_geometry(window) || !s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 
 	stage = "analog-inverse";
@@ -5794,7 +5856,8 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		}
 	}
 
-	if ((p->worker_mac_on_rx_window && !p->worker_mac_on_tx_isolation) ||
+	if ((p->worker_mac_on_rx_release && !p->worker_mac_on_rx_window) ||
+	    (p->worker_mac_on_rx_window && !p->worker_mac_on_tx_isolation) ||
 	    (p->worker_mac_on_tx_isolation && !p->worker_mac_on_rx_enable) ||
 	    (p->worker_mac_on_rx_enable && !p->worker_mac_on_rx_format) ||
 	    (p->worker_mac_on_rx_format && !p->worker_mac_on_rx_reload))
@@ -8660,6 +8723,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_RELEASE_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_WINDOW_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_WINDOW_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_TX_ISOLATION_DT))
 		return -EINVAL;
@@ -10271,6 +10338,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_format = of_property_present(np, S31_RUNTIME_MAC_ON_RX_FORMAT_DT);
 	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
 	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
+	p->worker_mac_on_rx_release = of_property_present(np, S31_RUNTIME_MAC_ON_RX_RELEASE_DT);
 	p->worker_mac_on_tx_isolation = of_property_present(np, S31_RUNTIME_MAC_ON_TX_ISOLATION_DT);
 	p->worker_rx_noise = of_property_present(np, S31_RUNTIME_RX_NOISE_DT);
 	p->worker_rfpll_cap = of_property_present(np, S31_RUNTIME_RFPLL_CAP_DT);
