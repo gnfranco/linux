@@ -82,6 +82,8 @@
 #define S31_RUNTIME_MAC_ON_RX_SNIFFER_DT "esp,phy-mac-on-rx-sniffer-trial"
 #define S31_RUNTIME_MAC_ON_RX_COEX_DT "esp,phy-mac-on-rx-coex-clock-trial"
 #define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
+#define S31_RUNTIME_MAC_ON_RX_TIMG_DT "esp,phy-mac-on-rx-timg0-snapshot-trial"
+#define S31_RUNTIME_D70B2_XTAL_DIAG_DT "esp,phy-d70b2-xtal-restore-diag"
 #define S31_RUNTIME_MAC_ON_RX_LP_ROOT_DT "esp,phy-mac-on-rx-lp-root-snapshot-trial"
 #define S31_RUNTIME_MAC_ON_RX_PHY_SNAPSHOT_DT "esp,phy-mac-on-rx-phy-snapshot-trial"
 #define S31_RUNTIME_MAC_ON_RX_RELEASE_DT "esp,phy-mac-on-rx-release-trial"
@@ -179,6 +181,7 @@ struct s31_icg_bench {
 	void __iomem *cmd_ram, *fe_update;
 	void __iomem *rx_agc, *rx_bb_a4, *rx_bb, *rx_fe;
 	void __iomem *rx_noise[2];
+	void __iomem *timg0, *timg_tee, *timg_pms_self, *timg_pms_timer;
 	u32 sar_clk, sar_date, sar_words[10];
 };
 
@@ -3728,22 +3731,88 @@ static bool s31_worker_rc_check(const struct s31_rc_trial *rc)
 	       (!rc->joint || s31_worker_mac_on_rx_guard(rc));
 }
 
-static int s31_worker_rc_conf(struct s31_rc_trial *rc, unsigned int index,
-			      u32 offset, u32 mask, u32 value)
+static noinline void s31_worker_xtal_inverse_refused(const struct s31_rc_trial *rc,
+						     unsigned int inverse,
+						     const char *boundary,
+						     u32 mask, u32 value,
+						     bool old_read, u32 old,
+						     bool store_attempted)
+{
+	struct s31_prepared_bench *p = rc->p;
+	struct device *dev = p->dev;
+	u32 expected_old, expected_next;
+	s64 local_slack_us, outer_slack_ms;
+	ktime_t now;
+	char actual[9] = "unread";
+
+	if (!dev || !p->b->timg0 ||
+	    !of_property_present(dev->of_node, S31_RUNTIME_D70B2_XTAL_DIAG_DT))
+		return;
+
+	/* These slacks describe the refusal boundary, after the guard returned. */
+	now = ktime_get();
+	local_slack_us = ktime_us_delta(rc->deadline, now);
+	outer_slack_ms = (s64)p->runtime->deadline_ms - ktime_to_ms(now) -
+			 (s64)rc->reserve;
+	expected_old = store_attempted ? old : rc->expected[S31_ANA_OBS_CFG];
+	expected_next = (expected_old & ~mask) | value;
+	if (old_read)
+		snprintf(actual, sizeof(actual), "%08x", old);
+
+	dev_info(dev,
+		 "S31_D70B2_XTAL_RESTORE_REFUSED generation=%llu inverse=%u boundary=%s store_attempted=%u actual_old=%s expected_old=%08x expected_next=%08x expected_selector=%08x expected_route=%08x post_failure_local_slack_us=%lld post_failure_outer_slack_ms=%lld reserve_ms=%llu\n",
+		 p->runtime->session.lease.live.generation, inverse, boundary,
+		 store_attempted, actual, expected_old, expected_next,
+		 rc->expected[S31_ANA_OBS_CFG], rc->expected[S31_ANA_OBS_ROUTE],
+		 local_slack_us, outer_slack_ms, rc->reserve);
+}
+
+static __always_inline int
+s31_worker_rc_conf_checked(struct s31_rc_trial *rc, unsigned int index,
+			   u32 offset, u32 mask, u32 value, unsigned int inverse)
 {
 	u32 old, next;
 
-	if (!s31_worker_rc_check(rc))
+	if (!s31_worker_rc_check(rc)) {
+		if (inverse)
+			s31_worker_xtal_inverse_refused(rc, inverse, "pre-guard", mask,
+							value, false, 0, false);
 		return -EIO;
+	}
 	old = readl(rc->p->b->ana + offset);
-	if (old != rc->expected[index])
+	if (old != rc->expected[index]) {
+		if (inverse)
+			s31_worker_xtal_inverse_refused(rc, inverse, "old-mismatch", mask,
+							value, true, old, false);
 		return -EIO;
+	}
 	next = (old & ~mask) | value;
 	if (next != old) {
 		rc->expected[index] = next;
 		writel(next, rc->p->b->ana + offset);
 	}
-	return s31_worker_rc_check(rc) ? 0 : -EIO;
+	if (s31_worker_rc_check(rc))
+		return 0;
+	if (inverse)
+		s31_worker_xtal_inverse_refused(rc, inverse, "post-guard", mask,
+						value, true, old, next != old);
+	return -EIO;
+}
+
+static int s31_worker_rc_conf(struct s31_rc_trial *rc, unsigned int index,
+			      u32 offset, u32 mask, u32 value)
+{
+	return s31_worker_rc_conf_checked(rc, index, offset, mask, value, 0);
+}
+
+static int s31_worker_xtal_restore(struct s31_rc_trial *rc)
+{
+	if (s31_worker_rc_conf_checked(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+				       S31_RC_GATE_SELECT, S31_RC_GATE_SELECT, 1) ||
+	    s31_worker_rc_conf_checked(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
+				       S31_RC_TSENS_SELECT, 0, 2))
+		return -EIO;
+	return 0;
 }
 
 static int s31_worker_rc_master_command(struct s31_rc_trial *rc, u32 command,
@@ -5516,6 +5585,23 @@ struct s31_rx_lp_root_snapshot {
 	u32 root, probe, power;
 };
 
+#define S31_TIMG_SAMPLES 5
+#define S31_TIMG_CALICFG 0x68
+#define S31_TIMG_CALICFG_RDY BIT(15)
+#define S31_TIMG_CALICFG1 0x6c
+#define S31_TIMG_CALICFG2 0x80
+#define S31_TIMG_TIMEOUT_CONFIG 0xffffff98
+
+struct s31_rx_timg_snapshot {
+	ktime_t begin, end;
+	const char *reason;
+	u32 access[4][5];
+	u32 config[2][8];
+	u32 raw[S31_TIMG_SAMPLES], timeout[S31_TIMG_SAMPLES];
+	unsigned int samples;
+	bool valid, changed;
+};
+
 struct s31_rx_phy_snapshot {
 	ktime_t timestamp;
 	const char *reason;
@@ -5527,6 +5613,7 @@ struct s31_rx_phy_snapshot {
 	struct s31_rx_lp_root_snapshot lp_root;
 	const char *lp_root_reason;
 	bool lp_root_valid;
+	struct s31_rx_timg_snapshot timg;
 };
 
 struct s31_mac_rx_window {
@@ -5646,6 +5733,132 @@ static void s31_rx_lp_root_capture(struct s31_rc_trial *rc,
 	sample->lp_root_reason = "ok";
 }
 
+/* The exact D70-B native policy and retained-boot TIMG0 access profile. */
+static const char *s31_rx_timg_guard(struct s31_rc_trial *rc, u32 fe, u32 *access)
+{
+	struct s31_prepared_bench *p = rc->p;
+	struct s31_icg_bench *b = p->b;
+	u32 root, probe;
+
+	if (!s31_rx_lp_route_guard(rc, fe))
+		return "guard";
+	if (readl(p->lp + S31_LPCON_CLK_CONF) != S31_LPCON_CLK_BASE ||
+	    readl(p->lp + S31_LPCON_WIFI_LP_CLK_CONF) ||
+	    regmap_read(b->lp_aon, S31_LP_AON_ROOT_CLK_CONF, &root) ||
+	    regmap_read(b->lp_aon, S31_LP_AON_CLK_PO_EN, &probe) ||
+	    root != 0x04000000 || probe ||
+	    readl(b->pmu + S31_PMU_LP_ACTIVE_CK_POWER) != 0x40000000)
+		return "lp-config";
+
+	access[0] = readl(b->timg_tee);
+	access[1] = readl(b->timg_pms_self);
+	if (access[0] != 3 || access[1] != 0x11)
+		return "permission";
+	access[2] = readl(b->timg_pms_timer);
+	if (access[2] != 0x11)
+		return "permission";
+	if (regmap_read(b->hp, 0x114, &access[3]) ||
+	    regmap_read(b->hp, 0x118, &access[4]) ||
+	    access[3] != 0x921 || access[4] != 0x11)
+		return "clock";
+	return ktime_before(ktime_get(), rc->deadline) ? NULL : "guard";
+}
+
+static const char *s31_rx_timg_config(void __iomem *base, u32 *words)
+{
+	static const u8 offsets[] = {
+		0xf8, 0xfc, 0x00, 0x24, 0x48, 0x70, S31_TIMG_CALICFG, S31_TIMG_CALICFG2,
+	};
+	static const u32 expected[] = {
+		0x02209142, 0x70000000, 0x60002000, 0x60002000,
+		0, 0, 0x00011000, S31_TIMG_TIMEOUT_CONFIG,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		u32 value;
+
+		words[i] = readl(base + offsets[i]);
+		value = words[i];
+		/* Preserve the raw RO one-shot completion status, not configuration. */
+		if (offsets[i] == S31_TIMG_CALICFG)
+			value &= ~S31_TIMG_CALICFG_RDY;
+		if (value != expected[i])
+			return i == 7 && (words[i] & BIT(0)) ? "timeout" : "timg-config";
+	}
+	return NULL;
+}
+
+static noinline void s31_rx_timg_capture(struct s31_rc_trial *rc,
+					 struct s31_rx_phy_snapshot *s, u32 fe)
+{
+	struct s31_rx_timg_snapshot *t = &s->timg;
+	void __iomem *base = rc->p->b->timg0;
+	unsigned int i;
+	bool changed = false;
+
+	if (!base)
+		return;
+
+	t->reason = "root";
+	if (!s->lp_root_valid || s->lp_root.root != 0x04000000 ||
+	    s->lp_root.probe || s->lp_root.power != 0x40000000)
+		return;
+
+	t->reason = s31_rx_timg_guard(rc, fe, t->access[0]);
+	if (t->reason)
+		return;
+	t->reason = s31_rx_timg_config(base, t->config[0]);
+	if (t->reason)
+		return;
+	t->reason = s31_rx_timg_guard(rc, fe, t->access[1]);
+	if (t->reason)
+		return;
+
+	/* The firmware's periodic engine is left running at its existing cadence. */
+	t->begin = ktime_get();
+	t->reason = "guard";
+	for (i = 0; i < S31_TIMG_SAMPLES; i++) {
+		if (!ktime_before(ktime_get(), rc->deadline))
+			return;
+		t->raw[i] = readl(base + S31_TIMG_CALICFG1);
+		t->timeout[i] = readl(base + S31_TIMG_CALICFG2);
+		t->samples++;
+		/* Space reads by more than one observed RC_SLOW period. */
+		if (i + 1 < S31_TIMG_SAMPLES)
+			udelay(8);
+	}
+	t->end = ktime_get();
+
+	t->reason = s31_rx_timg_guard(rc, fe, t->access[2]);
+	if (t->reason)
+		return;
+	t->reason = s31_rx_timg_config(base, t->config[1]);
+	if (t->reason)
+		return;
+	t->reason = s31_rx_timg_guard(rc, fe, t->access[3]);
+	if (t->reason)
+		return;
+
+	for (i = 0; i < S31_TIMG_SAMPLES; i++) {
+		u32 count = t->raw[i] >> 7;
+
+		if (t->timeout[i] != S31_TIMG_TIMEOUT_CONFIG) {
+			t->reason = t->timeout[i] & BIT(0) ? "timeout" : "timg-config";
+			return;
+		}
+		/* One RC_SLOW cycle, measured in 40 MHz XTAL cycles (80-220 kHz). */
+		if ((t->raw[i] & GENMASK(6, 0)) != BIT(0) || count < 182 || count > 500) {
+			t->reason = "invalid-sample";
+			return;
+		}
+		changed |= t->raw[i] != t->raw[0];
+	}
+	t->changed = changed;
+	t->valid = true;
+	t->reason = "ok";
+}
+
 /* Call only at an existing successful window guard, under the worker mutex. */
 static noinline void s31_rx_phy_capture(struct s31_rc_trial *rc,
 					struct s31_rx_phy_snapshot *sample,
@@ -5695,6 +5908,7 @@ static noinline void s31_rx_phy_capture(struct s31_rc_trial *rc,
 		s31_rx_lp_route_capture(rc, sample, fe);
 	if (p->worker_mac_on_rx_lp_root)
 		s31_rx_lp_root_capture(rc, sample, fe);
+	s31_rx_timg_capture(rc, sample, fe);
 }
 
 static noinline void s31_rx_phy_report(const struct s31_rc_trial *rc,
@@ -5726,6 +5940,24 @@ static noinline void s31_rx_phy_report(const struct s31_rc_trial *rc,
 				 (s64)s->timestamp, s->lp_root_valid,
 				 s->lp_root_reason ?: "snapshot", s->lp_root.root,
 				 s->lp_root.probe, s->lp_root.power);
+		if (rc->p->b->timg0) {
+			const struct s31_rx_timg_snapshot *t = &s->timg;
+			const u32 *r = t->raw, *to = t->timeout;
+
+			dev_info(rc->p->dev,
+				 "S31_RX_TIMG0 v=1 generation=%llu attempt=1 phase=%s ns=%lld begin=%lld end=%lld valid=%u reason=%s live=%s samples=%u raw=%08x/%08x/%08x/%08x/%08x timeout=%08x/%08x/%08x/%08x/%08x access_le=%*phN/%*phN/%*phN/%*phN config_le=%*phN/%*phN\n",
+				 rc->p->runtime->session.lease.live.generation, phases[i],
+				 (s64)s->timestamp, (s64)t->begin, (s64)t->end, t->valid,
+				 t->reason ?: "not-reached", t->changed ? "changed" : "unknown",
+				 t->samples, r[0], r[1], r[2], r[3], r[4],
+				 to[0], to[1], to[2], to[3], to[4],
+				 (int)sizeof(t->access[0]), t->access[0],
+				 (int)sizeof(t->access[1]), t->access[1],
+				 (int)sizeof(t->access[2]), t->access[2],
+				 (int)sizeof(t->access[3]), t->access[3],
+				 (int)sizeof(t->config[0]), t->config[0],
+				 (int)sizeof(t->config[1]), t->config[1]);
+		}
 	}
 }
 
@@ -6957,9 +7189,7 @@ static int s31_worker_sar2_xtal(struct s31_rc_trial *rc, u64 reserve)
 	}
 
 	/* The guarded restore refuses stores if the command lost live ownership. */
-	if (s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1,
-			       S31_RC_GATE_SELECT, S31_RC_GATE_SELECT) ||
-	    s31_worker_rc_conf(rc, S31_ANA_OBS_CFG, S31_ANA_CONF1, S31_RC_TSENS_SELECT, 0)) {
+	if (s31_worker_xtal_restore(rc)) {
 		stage = "xtal-restore";
 		goto report;
 	}
@@ -8895,6 +9125,32 @@ static int s31_icg_bench_run(struct platform_device *pdev, struct device *claims
 	if (ret)
 		goto out;
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_TIMG_DT)) {
+		b.timg0 = esp32s31_wifi_map_snapshot(pdev, claims, "timg0", 0x20580000, 0x100);
+		if (IS_ERR(b.timg0)) {
+			ret = PTR_ERR(b.timg0);
+			goto out;
+		}
+		b.timg_tee = esp32s31_wifi_map_snapshot(pdev, claims, "timg0-tee-supervisor",
+							0x20504200, 4);
+		if (IS_ERR(b.timg_tee)) {
+			ret = PTR_ERR(b.timg_tee);
+			goto out;
+		}
+		b.timg_pms_self = esp32s31_wifi_map_snapshot(pdev, claims, "timg0-pms-self",
+							     0x2058a098, 4);
+		if (IS_ERR(b.timg_pms_self)) {
+			ret = PTR_ERR(b.timg_pms_self);
+			goto out;
+		}
+		b.timg_pms_timer = esp32s31_wifi_map_snapshot(pdev, claims, "timg0-pms-timer",
+							      0x2058a074, 4);
+		if (IS_ERR(b.timg_pms_timer)) {
+			ret = PTR_ERR(b.timg_pms_timer);
+			goto out;
+		}
+	}
+
 	/* The terminal owner claims the TSENS bank before any lease. */
 	if (of_property_present(dev->of_node, S31_RUNTIME_TSENS_MEASURE_DT)) {
 		b.tsens = esp32s31_wifi_map_snapshot(pdev, claims, "tsens", 0x20818000, 0x2c);
@@ -9158,6 +9414,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_m0_bit = of_property_present(dev->of_node, S31_RUNTIME_BIAS_M0_BIT_DT);
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
+
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_TIMG_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_LP_ROOT_DT))
+		return -EINVAL;
 
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_LP_ROOT_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT))
