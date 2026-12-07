@@ -1160,7 +1160,7 @@ struct s31_prepared_bench {
 	bool worker_rfpll_freq;
 	bool worker_rfpll_ch7;
 	bool worker_post_cap;
-	bool worker_sar2_xtal;
+	bool worker_sar2_xtal, worker_d70b2_xtal_diag;
 	bool worker_rx_bootstrap;
 	bool worker_rx_active, worker_rx_analog, worker_rx_noise, worker_rx_dma;
 	bool worker_mac_rx;
@@ -3752,7 +3752,7 @@ static noinline void s31_worker_xtal_inverse_refused(const struct s31_rc_trial *
 	char actual[9] = "unread";
 
 	if (!dev || !p->b->timg0 ||
-	    !of_property_present(dev->of_node, S31_RUNTIME_D70B2_XTAL_DIAG_DT))
+	    !p->worker_d70b2_xtal_diag)
 		return;
 
 	/* These slacks describe the refusal boundary, after the guard returned. */
@@ -11273,6 +11273,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rfpll_ch7 = of_property_present(np, S31_RUNTIME_RFPLL_CH7_DT);
 	p->worker_post_cap = of_property_present(np, S31_RUNTIME_POST_CAP_DT);
 	p->worker_sar2_xtal = of_property_present(np, S31_RUNTIME_SAR2_XTAL_DT);
+	p->worker_d70b2_xtal_diag = of_property_present(np, S31_RUNTIME_D70B2_XTAL_DIAG_DT);
 	p->worker_rx_bootstrap = of_property_present(np, S31_RUNTIME_RX_BOOTSTRAP_DT);
 	p->worker_rx_active = of_property_present(np, S31_RUNTIME_RX_ACTIVE_DT);
 	p->worker_rx_analog = of_property_present(np, S31_RUNTIME_RX_ANALOG_DT);
