@@ -82,6 +82,7 @@
 #define S31_RUNTIME_MAC_ON_RX_SNIFFER_DT "esp,phy-mac-on-rx-sniffer-trial"
 #define S31_RUNTIME_MAC_ON_RX_COEX_DT "esp,phy-mac-on-rx-coex-clock-trial"
 #define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
+#define S31_RUNTIME_MAC_ON_RX_D74_DT "esp,phy-mac-on-rx-mpdu-observe-trial"
 #define S31_RUNTIME_MAC_ON_RX_D73_DT "esp,phy-mac-on-rx-coex-on-wifipwr-trial"
 #define S31_RUNTIME_MAC_ON_RX_D72_DT "esp,phy-mac-on-rx-wifipwr-gate-trial"
 #define S31_RUNTIME_MAC_ON_RX_D71_DT "esp,phy-mac-on-rx-wifipwr-route-trial"
@@ -1180,6 +1181,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_phy_snapshot;
 	bool worker_mac_on_rx_lp_route, worker_mac_on_rx_d71;
 	bool worker_mac_on_rx_d72, mac_rx_wifipwr_on;
+	bool worker_mac_on_rx_d74;
 	bool worker_mac_on_rx_d73, mac_rx_d73_coex_on, d73_uncertain;
 	u32 d72_check_gate;
 	bool worker_mac_on_rx_lp_root;
@@ -5586,6 +5588,10 @@ static int s31_worker_mac_rx_enable_trial(struct s31_rc_trial *rc,
 #define S31_D72_GATE_EDGE_RESERVE_MS 250
 #define S31_D72_POST_RX_RESERVE_MS 750
 #define S31_D73_COEX_EDGE_RESERVE_MS 250
+#define S31_D74_MPDU_ADDR	0x2010430c
+#define S31_D74_SAMPLE_MS	125
+#define S31_D74_INVERSE_MS	(S31_D71_INVERSE_RESERVE_MS + \
+				 S31_D72_GATE_EDGE_RESERVE_MS + S31_D73_COEX_EDGE_RESERVE_MS)
 #define S31_MAC_RX_WINDOW_BYTES	128
 #define S31_MAC_RX_FE_FORCED_OFF	0x4080ca50
 #define S31_MAC_RX_FE_RELEASED	0x4080c850
@@ -5673,11 +5679,27 @@ struct s31_rx_phy_snapshot {
 	struct s31_d71_pair d71;
 };
 
+struct s31_d74_sample {
+	ktime_t begin, end, cutoff;
+	s64 local_ns, session_ms;
+	const char *reason;
+	u32 word;
+	bool attempted, read, valid, pre_guard, post_guard;
+};
+
+struct s31_d74_observer {
+	void __iomem *reg;
+	const char *map_reason;
+	u64 generation;
+	struct s31_d74_sample samples[2];
+};
+
 struct s31_mac_rx_window {
 	struct s31_mac_rx_window_sample before, after[2];
 	struct s31_rx_phy_snapshot phy[S31_RX_PHY_PHASES];
 	struct s31_d71_edge d71_set, d71_restore;
 	struct s31_d71_edge d72_set, d72_restore;
+	struct s31_d74_observer mpdu;
 	struct s31_d71_edge d73_set, d73_restore;
 };
 
@@ -6180,6 +6202,105 @@ static bool s31_d71_pre_live(const struct s31_rx_phy_snapshot *pre)
 {
 	return s31_d71_sample(pre, 0, pre->d71.words[0].force, S31_LPCON_CLK_BASE) &&
 	       pre->timg.changed;
+}
+
+static bool s31_d74_live(struct s31_rc_trial *rc, u64 generation)
+{
+	struct s31_prepared_bench *p = rc->p;
+	const u32 gate = S31_LPCON_CLK_BASE | S31_LPCON_CLK_WIFIPWR | S31_LPCON_CLK_COEX;
+	struct s31_d71_pair pair = {};
+
+	lockdep_assert_held(&s31_icg_bench_lock);
+	return p->runtime->session.lease.live.generation == generation &&
+	       p->worker_mac_on_rx_d73 && p->mac_rx_d73_coex_on &&
+	       p->mac_rx_wifipwr_on && !p->d73_uncertain &&
+	       rc->joint->expected[S31_MAC_RELOAD_CTRL] == 0x8005b000 &&
+	       s31_d71_read(rc, &pair, S31_MAC_RX_FE_RELEASED, gate, S31_GATE_TRACKED) &&
+	       pair.words[0].route == S31_LPCON_WIFI_RC_SLOW && pair.words[0].force == 4;
+}
+
+static noinline void s31_d74_observe(struct s31_rc_trial *rc,
+				     struct s31_d74_observer *observer,
+				     const struct s31_rx_phy_snapshot *pre,
+				     const struct s31_rx_phy_snapshot *active, bool late)
+{
+	struct s31_d74_sample *sample = &observer->samples[late];
+	struct s31_prepared_bench *p = rc->p;
+	const u32 gate = S31_LPCON_CLK_BASE | S31_LPCON_CLK_WIFIPWR | S31_LPCON_CLK_COEX;
+	unsigned int remaining_ms = S31_D74_INVERSE_MS;
+	struct s31_rc_trial scoped = *rc;
+
+	if (!p->worker_mac_on_rx_d74 || sample->attempted)
+		return;
+	if (late && !observer->samples[0].valid)
+		return;
+
+	sample->attempted = true;
+	sample->reason = observer->map_reason;
+	if (!observer->reg)
+		return;
+	sample->reason = "snapshot";
+	if (!s31_d71_pre_live(pre) || active->valid != GENMASK(S31_RX_PHY_WORDS - 1, 0) ||
+	    !active->reason || strcmp(active->reason, "ok") ||
+	    !active->lp_root_valid || active->words[S31_RX_PHY_LPCON_CLK] != gate ||
+	    !s31_d71_sample(active, S31_LPCON_WIFI_RC_SLOW, 4, gate))
+		return;
+
+	/* Only the early slot precedes D73's hold and POST_WINDOW snapshot. */
+	if (!late)
+		remaining_ms += S31_D72_POST_RX_RESERVE_MS +
+				S31_MAC_RX_WINDOW_US / 1000 + 1 + S31_D74_SAMPLE_MS;
+
+	sample->begin = ktime_get();
+	sample->cutoff = ktime_add_ms(sample->begin, S31_D74_SAMPLE_MS);
+	sample->local_ns = ktime_sub(rc->deadline, sample->begin);
+	sample->session_ms = (s64)p->runtime->deadline_ms - (s64)s31_runtime_now_ms(p) -
+			     (s64)rc->reserve;
+	scoped.deadline = sample->cutoff;
+	scoped.reserve += remaining_ms;
+	sample->reason = "reserve";
+	if (!ktime_before(ktime_add_ms(sample->cutoff, remaining_ms), rc->deadline) ||
+	    !s31_worker_bias_time_check(p, scoped.reserve + S31_D74_SAMPLE_MS, false))
+		return;
+
+	sample->reason = "pre-guard";
+	sample->pre_guard = s31_d74_live(&scoped, observer->generation);
+	if (!sample->pre_guard || !s31_worker_bias_time_check(p, scoped.reserve, false) ||
+	    !ktime_before(ktime_get(), scoped.deadline))
+		return;
+
+	/* The cutoff gates admission and acceptance; readl() is synchronous. */
+	sample->word = readl(observer->reg);
+	sample->read = true;
+	sample->post_guard = s31_d74_live(&scoped, observer->generation) &&
+			     s31_worker_bias_time_check(p, scoped.reserve, false);
+	sample->end = ktime_get();
+	sample->reason = "post-guard";
+	if (!sample->post_guard || !ktime_before(sample->end, scoped.deadline))
+		return;
+
+	sample->reason = "all-ones";
+	if (sample->word == U32_MAX)
+		return;
+	sample->reason = "ok";
+	sample->valid = true;
+}
+
+static void s31_d74_report(const struct s31_rc_trial *rc, const struct s31_d74_observer *observer)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(observer->samples); i++) {
+		const struct s31_d74_sample *s = &observer->samples[i];
+
+		dev_info(rc->p->dev,
+			 "S31_D74_MPDU v=1 generation=%llu attempt=1 phase=%s addr=%08x begin=%lld end=%lld cutoff=%lld attempted=%u read=%u valid=%u word=%08x low16=%04x local_ns=%lld session_ms=%lld pre_guard=%u post_guard=%u reason=%s\n",
+			 observer->generation, i ? "POST_WINDOW" : "POST_RX", S31_D74_MPDU_ADDR,
+			 (s64)s->begin, (s64)s->end, (s64)s->cutoff,
+			 s->attempted, s->read, s->valid, s->word, s->word & 0xffff,
+			 s->local_ns, s->session_ms, s->pre_guard, s->post_guard,
+			 s->reason ?: "not-reached");
+	}
 }
 
 static bool s31_d71_can_inverse(const struct s31_d71_edge *set,
@@ -6812,6 +6933,8 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 			goto disable;
 	}
 
+	if (p->worker_mac_on_rx_d74)
+		s31_d74_observe(rc, &window->mpdu, pre, &window->phy[S31_RX_PHY_POST_RX], false);
 	stage = "before-disable";
 	usleep_range(S31_MAC_RX_WINDOW_US, S31_MAC_RX_WINDOW_US + 1000);
 	if (!s31_worker_mac_rx_window_active(rc, fe))
@@ -6826,6 +6949,8 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		d71_samples_ok &= s31_d71_sample(&window->phy[S31_RX_PHY_POST_WINDOW],
 						 S31_LPCON_WIFI_RC_SLOW,
 						 pre->d71.words[0].force, lp_gate);
+	if (p->worker_mac_on_rx_d74)
+		s31_d74_observe(rc, &window->mpdu, pre, &window->phy[S31_RX_PHY_POST_WINDOW], true);
 disable:
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=2 addr=20104080 value=0005b000\n");
 	if ((p->worker_mac_on_rx_release && !s31_worker_mac_rx_window_active(rc, fe)) ||
@@ -6954,8 +7079,11 @@ report:
 		 ret ? "failed" : "observed", stage, evidence, changed, buffers,
 		 S31_MAC_RX_WINDOW_US, elapsed, disabled, restored, !!p->mac_clock_attempted);
 	/* On an uncertain disable, leave diagnostics to the existing failure path. */
-	if (p->worker_mac_on_rx_phy_snapshot && (disabled || !rx_started))
+	if (p->worker_mac_on_rx_phy_snapshot && (disabled || !rx_started)) {
 		s31_rx_phy_report(rc, window);
+		if (p->worker_mac_on_rx_d74)
+			s31_d74_report(rc, &window->mpdu);
+	}
 	rc->rx_window = NULL;
 	rc->deadline = combined;
 	return ret;
@@ -7118,6 +7246,19 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 			goto report;
 	}
 
+	if (p->worker_mac_on_rx_d74 && window) {
+		struct s31_d74_observer *observer = &window->mpdu;
+
+		observer->generation = p->runtime->session.lease.live.generation;
+		observer->map_reason = "claim";
+		if (request_mem_region(S31_D74_MPDU_ADDR, sizeof(u32), dev_name(p->dev))) {
+			observer->map_reason = "map";
+			observer->reg = ioremap(S31_D74_MPDU_ADDR, sizeof(u32));
+			if (!observer->reg)
+				release_mem_region(S31_D74_MPDU_ADDR, sizeof(u32));
+		}
+	}
+
 	for (phase = 0; phase < ARRAY_SIZE(s31_mac_clock_words); phase++) {
 		int check;
 
@@ -7233,6 +7374,11 @@ report:
 				 "S31_MAC_RX_WINDOW outcome=skipped stage=prerequisite pinned=%u\n",
 				 !!p->mac_clock_attempted);
 		}
+	}
+	if (window && window->mpdu.reg) {
+		iounmap(window->mpdu.reg);
+		if (!p->mac_clock_attempted)
+			release_mem_region(S31_D74_MPDU_ADDR, sizeof(u32));
 	}
 	kfree(window);
 
@@ -9956,6 +10102,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D74_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D73_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D73_DT) &&
 	    (!of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D72_DT) ||
 	     of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_COEX_DT)))
@@ -11617,6 +11767,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_coex = of_property_present(np, S31_RUNTIME_MAC_ON_RX_COEX_DT);
 	p->worker_mac_on_rx_d71 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D71_DT);
 	p->worker_mac_on_rx_d72 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D72_DT);
+	p->worker_mac_on_rx_d74 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D74_DT);
 	p->worker_mac_on_rx_d73 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D73_DT);
 	p->worker_mac_on_rx_lp_route = of_property_present(np, S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT);
 	p->worker_mac_on_rx_lp_root = of_property_present(np, S31_RUNTIME_MAC_ON_RX_LP_ROOT_DT);
