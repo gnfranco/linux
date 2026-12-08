@@ -82,6 +82,7 @@
 #define S31_RUNTIME_MAC_ON_RX_SNIFFER_DT "esp,phy-mac-on-rx-sniffer-trial"
 #define S31_RUNTIME_MAC_ON_RX_COEX_DT "esp,phy-mac-on-rx-coex-clock-trial"
 #define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
+#define S31_RUNTIME_MAC_ON_RX_D78_DT "esp,phy-mac-on-rx-brx-observe-d78"
 #define S31_RUNTIME_MAC_ON_RX_D75_DT "esp,phy-mac-on-rx-bb-default-trial"
 #define S31_RUNTIME_MAC_ON_RX_D74_DT "esp,phy-mac-on-rx-mpdu-observe-trial"
 #define S31_RUNTIME_MAC_ON_RX_D73_DT "esp,phy-mac-on-rx-coex-on-wifipwr-trial"
@@ -1182,7 +1183,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_phy_snapshot;
 	bool worker_mac_on_rx_lp_route, worker_mac_on_rx_d71;
 	bool worker_mac_on_rx_d72, mac_rx_wifipwr_on;
-	bool worker_mac_on_rx_d74, worker_mac_on_rx_d75;
+	bool worker_mac_on_rx_d74, worker_mac_on_rx_d75, worker_mac_on_rx_d78;
 	bool worker_mac_on_rx_d73, mac_rx_d73_coex_on, d73_uncertain;
 	u32 d72_check_gate;
 	bool worker_mac_on_rx_lp_root;
@@ -5777,6 +5778,8 @@ static int s31_worker_mac_rx_enable_trial(struct s31_rc_trial *rc,
 #define S31_D72_POST_RX_RESERVE_MS 750
 #define S31_D73_COEX_EDGE_RESERVE_MS 250
 #define S31_D74_MPDU_ADDR	0x2010430c
+#define S31_D78_BRX_ADDR	0x20104314
+#define S31_D78_BRX_MASK	GENMASK(9, 0)
 #define S31_D75_SET_MS		350
 #define S31_D75_INVERSE_MS	500
 #define S31_D74_SAMPLE_MS	125
@@ -5877,7 +5880,16 @@ struct s31_d74_sample {
 	bool attempted, read, valid, pre_guard, post_guard;
 };
 
+struct s31_d78_sample {
+	void __iomem *reg;
+	const char *map_reason;
+	ktime_t mpdu_begin, mpdu_end, brx_begin, brx_end;
+	u32 word;
+	bool read;
+};
+
 struct s31_d74_observer {
+	struct s31_d78_sample brx;
 	void __iomem *reg;
 	const char *map_reason;
 	u64 generation;
@@ -6424,7 +6436,9 @@ static noinline void s31_d74_observe(struct s31_rc_trial *rc,
 				     const struct s31_rx_phy_snapshot *active, bool late)
 {
 	struct s31_d74_sample *sample = &observer->samples[late];
+	struct s31_d78_sample *brx = &observer->brx;
 	struct s31_prepared_bench *p = rc->p;
+	bool paired = p->worker_mac_on_rx_d78;
 	const u32 gate = S31_LPCON_CLK_BASE | S31_LPCON_CLK_WIFIPWR | S31_LPCON_CLK_COEX;
 	unsigned int remaining_ms = S31_D74_INVERSE_MS + s31_d75_inverse_ms(rc);
 	struct s31_rc_trial scoped = *rc;
@@ -6434,10 +6448,22 @@ static noinline void s31_d74_observe(struct s31_rc_trial *rc,
 	if (late && !rc->d75 && !observer->samples[0].valid)
 		return;
 
+	if (paired && (!late || !rc->d75))
+		return;
+
 	sample->attempted = true;
+	if (paired && (!s31_d75_scope(rc) || !rc->d75->active ||
+		       rc->d75->generation != observer->generation)) {
+		sample->reason = "scope";
+		return;
+	}
 	sample->reason = observer->map_reason;
 	if (!observer->reg)
 		return;
+	if (paired && !brx->reg) {
+		sample->reason = brx->map_reason;
+		return;
+	}
 	sample->reason = "snapshot";
 	if (!s31_d71_pre_live(pre) ||
 	    (!rc->d75 && (active->valid != GENMASK(S31_RX_PHY_WORDS - 1, 0) ||
@@ -6467,24 +6493,50 @@ static noinline void s31_d74_observe(struct s31_rc_trial *rc,
 	sample->pre_guard = s31_d74_live(&scoped, observer->generation);
 	if (sample->pre_guard && rc->d75)
 		sample->pre_guard = s31_d75_bb_read(&scoped, &rc->d75->mpdu_before);
-	if (!sample->pre_guard || !s31_worker_bias_time_check(p, scoped.reserve, false) ||
-	    !ktime_before(ktime_get(), scoped.deadline))
+	if (!sample->pre_guard || !s31_worker_bias_time_check(p, scoped.reserve, false))
 		return;
 
 	/* The cutoff gates admission and acceptance; readl() is synchronous. */
+	if (paired) {
+		brx->mpdu_begin = ktime_get();
+		if (!ktime_before(brx->mpdu_begin, scoped.deadline)) {
+			brx->mpdu_begin = 0;
+			return;
+		}
+	} else if (!ktime_before(ktime_get(), scoped.deadline)) {
+		return;
+	}
 	sample->word = readl(observer->reg);
 	sample->read = true;
+	if (paired) {
+		bool lease_ok;
+
+		brx->mpdu_end = ktime_get();
+		lease_ok = s31_worker_bias_time_check(p, scoped.reserve, false);
+		brx->brx_begin = ktime_get();
+		if (!lease_ok || !ktime_before(brx->brx_begin, scoped.deadline)) {
+			brx->brx_begin = 0;
+			sample->end = ktime_get();
+			sample->reason = "between-loads";
+			return;
+		}
+		brx->word = readl(brx->reg);
+		brx->brx_end = ktime_get();
+		brx->read = true;
+	}
 	sample->post_guard = s31_d74_live(&scoped, observer->generation) &&
 			     s31_worker_bias_time_check(p, scoped.reserve, false);
 	if (sample->post_guard && rc->d75)
 		sample->post_guard = s31_d75_bb_read(&scoped, &rc->d75->mpdu_after);
+	if (paired && sample->post_guard)
+		sample->post_guard = s31_worker_bias_time_check(p, scoped.reserve, false);
 	sample->end = ktime_get();
 	sample->reason = "post-guard";
 	if (!sample->post_guard || !ktime_before(sample->end, scoped.deadline))
 		return;
 
 	sample->reason = "all-ones";
-	if (sample->word == U32_MAX)
+	if (sample->word == U32_MAX || (paired && brx->word == U32_MAX))
 		return;
 	sample->reason = "ok";
 	sample->valid = true;
@@ -6506,6 +6558,22 @@ static void s31_d74_report(const struct s31_rc_trial *rc, const struct s31_d74_o
 			 s->local_ns, s->session_ms, s->pre_guard, s->post_guard,
 			 s->reason ?: "not-reached");
 	}
+}
+
+static void s31_d78_report(const struct s31_rc_trial *rc, const struct s31_d74_observer *observer)
+{
+	const struct s31_d74_sample *s = &observer->samples[1];
+	const struct s31_d78_sample *brx = &observer->brx;
+
+	dev_info(rc->p->dev,
+		 "S31_D78_BRX v=1 generation=%llu attempt=1 phase=POST_WINDOW addr=%08x mask=%08x mpdu_begin=%lld mpdu_end=%lld brx_begin=%lld brx_end=%lld cutoff=%lld mpdu_read=%u brx_read=%u valid=%u word=%08x low10=%03x pre_guard=%u post_guard=%u mpdu_map=%s brx_map=%s reason=%s\n",
+		 observer->generation, S31_D78_BRX_ADDR, (u32)S31_D78_BRX_MASK,
+		 (s64)brx->mpdu_begin, (s64)brx->mpdu_end, (s64)brx->brx_begin,
+		 (s64)brx->brx_end, (s64)s->cutoff, s->read, brx->read, s->valid,
+		 brx->word, (u32)(brx->word & S31_D78_BRX_MASK), s->pre_guard, s->post_guard,
+		 observer->reg ? "ok" : (observer->map_reason ?: "not-reached"),
+		 brx->reg ? "ok" : (brx->map_reason ?: "not-reached"),
+		 s->reason ?: "not-reached");
 }
 
 static bool s31_d71_can_inverse(const struct s31_d71_edge *set,
@@ -7555,6 +7623,8 @@ report:
 	}
 	if (rc->d75)
 		s31_d74_report(rc, &window->mpdu);
+	if (p->worker_mac_on_rx_d78)
+		s31_d78_report(rc, &window->mpdu);
 	rc->d75 = NULL;
 	rc->rx_window = NULL;
 	rc->deadline = combined;
@@ -7731,6 +7801,18 @@ static int s31_worker_mac_clock_trial(struct s31_rc_trial *rc, u64 reserve,
 		}
 	}
 
+	if (p->worker_mac_on_rx_d78 && window) {
+		struct s31_d78_sample *brx = &window->mpdu.brx;
+
+		brx->map_reason = "claim";
+		if (request_mem_region(S31_D78_BRX_ADDR, sizeof(u32), dev_name(p->dev))) {
+			brx->map_reason = "map";
+			brx->reg = ioremap(S31_D78_BRX_ADDR, sizeof(u32));
+			if (!brx->reg)
+				release_mem_region(S31_D78_BRX_ADDR, sizeof(u32));
+		}
+	}
+
 	for (phase = 0; phase < ARRAY_SIZE(s31_mac_clock_words); phase++) {
 		int check;
 
@@ -7845,12 +7927,19 @@ report:
 			dev_info(p->dev,
 				 "S31_MAC_RX_WINDOW outcome=skipped stage=prerequisite pinned=%u\n",
 				 !!p->mac_clock_attempted);
+			if (window && p->worker_mac_on_rx_d78)
+				s31_d78_report(rc, &window->mpdu);
 		}
 	}
 	if (window && window->mpdu.reg) {
 		iounmap(window->mpdu.reg);
 		if (!p->mac_clock_attempted)
 			release_mem_region(S31_D74_MPDU_ADDR, sizeof(u32));
+	}
+	if (window && window->mpdu.brx.reg) {
+		iounmap(window->mpdu.brx.reg);
+		if (!p->mac_clock_attempted)
+			release_mem_region(S31_D78_BRX_ADDR, sizeof(u32));
 	}
 	kfree(window);
 
@@ -10574,6 +10663,10 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D78_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D75_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D75_DT) &&
 	    (!of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D74_DT) ||
 	     !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D73_DT) ||
@@ -12246,6 +12339,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_d71 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D71_DT);
 	p->worker_mac_on_rx_d72 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D72_DT);
 	p->worker_mac_on_rx_d74 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D74_DT);
+	p->worker_mac_on_rx_d78 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D78_DT);
 	p->worker_mac_on_rx_d75 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D75_DT);
 	p->worker_mac_on_rx_d73 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D73_DT);
 	p->worker_mac_on_rx_lp_route = of_property_present(np, S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT);
