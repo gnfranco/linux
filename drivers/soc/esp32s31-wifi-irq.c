@@ -5792,6 +5792,7 @@ static int s31_worker_mac_rx_enable_trial(struct s31_rc_trial *rc,
 struct s31_mac_rx_window_sample {
 	u8 desc[S31_RX_DMA_DESC_BYTES];
 	u8 data[S31_RX_DMA_COUNT][S31_MAC_RX_WINDOW_BYTES];
+	u16 tail_nonzero[S31_RX_DMA_COUNT];
 };
 
 enum s31_rx_phy_phase {
@@ -7174,13 +7175,25 @@ static void s31_worker_mac_rx_window_sample(struct s31_mac_rx_window_sample *sam
 		for (j = 0; j < S31_MAC_RX_WINDOW_BYTES; j++)
 			sample->data[i][j] = READ_ONCE(cpu[S31_RX_DMA_DESC_BYTES +
 							 i * S31_RX_DMA_BUF_SIZE + j]);
+	for (i = 0; i < S31_RX_DMA_COUNT; i++) {
+		const u8 *buf = cpu + S31_RX_DMA_DESC_BYTES + i * S31_RX_DMA_BUF_SIZE;
+		u16 nonzero = 0;
+
+		for (j = S31_MAC_RX_WINDOW_BYTES; j < S31_RX_DMA_BUF_SIZE; j++)
+			nonzero += !!READ_ONCE(buf[j]);
+		sample->tail_nonzero[i] = nonzero;
+	}
 }
 
 static bool s31_worker_mac_rx_window_geometry(const struct s31_mac_rx_window *window)
 {
 	unsigned int i;
 
-	if (memcmp(&window->after[0], &window->after[1], sizeof(window->after[0])))
+	/* Tail counts are observational and must not gate rollback. */
+	if (memcmp(window->after[0].desc, window->after[1].desc,
+		   sizeof(window->after[0].desc)) ||
+	    memcmp(window->after[0].data, window->after[1].data,
+		   sizeof(window->after[0].data)))
 		return false;
 	for (i = 0; i < S31_RX_DMA_DESC_BYTES; i += S31_RX_DMA_DESC_SIZE) {
 		const u8 *before = window->before.desc + i;
@@ -7225,6 +7238,26 @@ static unsigned int s31_worker_mac_rx_window_report(struct s31_rc_trial *rc,
 				 i, j, before + j, after + j);
 	}
 	return buffers;
+}
+
+static void s31_worker_mac_rx_window_report_tail(struct s31_rc_trial *rc,
+						 const struct s31_mac_rx_window *window)
+{
+	unsigned int i;
+
+	for (i = 0; i < S31_RX_DMA_COUNT; i++) {
+		unsigned int before = window->before.tail_nonzero[i];
+		unsigned int a = window->after[0].tail_nonzero[i];
+		unsigned int b = window->after[1].tail_nonzero[i];
+		const char *classification = "inconclusive";
+
+		/* Matching nonzero counts do not imply matching bytes. */
+		if (!before && a == b)
+			classification = a ? "observed-nonzero" : "zero-baseline";
+		dev_info(rc->p->dev,
+			 "S31_D88_TAIL index=%u before=%u a=%u b=%u classification=%s\n",
+			 i, before, a, b, classification);
+	}
 }
 
 static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
@@ -7566,8 +7599,11 @@ analog_inverse:
 		goto report;
 	}
 	stage = "complete";
-	if (!d75_failure)
+	if (!d75_failure) {
 		ret = 0;
+		if (rx_started)
+			s31_worker_mac_rx_window_report_tail(rc, window);
+	}
 report:
 	if (rc->d75 && !d75_unwinding) {
 		d75_failure = stage;
