@@ -82,6 +82,7 @@
 #define S31_RUNTIME_MAC_ON_RX_SNIFFER_DT "esp,phy-mac-on-rx-sniffer-trial"
 #define S31_RUNTIME_MAC_ON_RX_COEX_DT "esp,phy-mac-on-rx-coex-clock-trial"
 #define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
+#define S31_RUNTIME_RX_DMA_CAPACITY_DT "esp,phy-rx-dma-capacity-1700"
 #define S31_RUNTIME_MAC_ON_RX_D78_DT "esp,phy-mac-on-rx-brx-observe-d78"
 #define S31_RUNTIME_MAC_ON_RX_D75_DT "esp,phy-mac-on-rx-bb-default-trial"
 #define S31_RUNTIME_MAC_ON_RX_D74_DT "esp,phy-mac-on-rx-mpdu-observe-trial"
@@ -1167,6 +1168,7 @@ struct s31_prepared_bench {
 	bool worker_post_cap;
 	bool worker_sar2_xtal, worker_d70b2_xtal_diag;
 	bool worker_rx_bootstrap;
+	u32 rx_dma_capacity; /* Fixed at worker registration. */
 	bool worker_rx_active, worker_rx_analog, worker_rx_noise, worker_rx_dma;
 	bool worker_mac_rx;
 	bool worker_mac_policy;
@@ -5197,7 +5199,8 @@ static bool s31_worker_mac_on_sample(struct s31_rc_trial *rc, void __iomem **reg
 		}
 	}
 
-	if (!s31_rx_dma_build(fresh, dma, dma + S31_RX_DMA_DESC_BYTES))
+	if (!s31_rx_dma_build_capacity(fresh, dma, dma + S31_RX_DMA_DESC_BYTES,
+				       rc->p->rx_dma_capacity))
 		return false;
 	dma_rmb();
 	for (pass = 0; pass < ARRAY_SIZE(desc); pass++)
@@ -5523,17 +5526,18 @@ static bool s31_worker_mac_reload_guard(struct s31_rc_trial *rc, struct s31_mac_
 }
 
 static bool s31_worker_mac_reload_desc(const u8 *cpu, u32 dma,
-				       struct s31_rc_trial *rc)
+				       struct s31_rc_trial *rc, bool check_live)
 {
 	u8 fresh[S31_RX_DMA_DESC_BYTES];
 	unsigned int i, pass;
 
-	if (!s31_rx_dma_build(fresh, dma, dma + S31_RX_DMA_DESC_BYTES))
+	if (!s31_rx_dma_build_capacity(fresh, dma, dma + S31_RX_DMA_DESC_BYTES,
+				       rc->p->rx_dma_capacity))
 		return false;
 	for (pass = 0; pass < 2; pass++) {
 		dma_rmb();
 		for (i = 0; i < sizeof(fresh); i++)
-			if ((rc && !s31_worker_mac_on_rx_live(rc)) ||
+			if ((check_live && !s31_worker_mac_on_rx_live(rc)) ||
 			    READ_ONCE(cpu[i]) != fresh[i])
 				return false;
 	}
@@ -5575,7 +5579,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 	if (!s31_worker_mac_reload_formats(rc, reload, true))
 		return -EIO;
 	*stage = "descriptors";
-	if (!s31_worker_mac_reload_desc(cpu, dma, NULL))
+	if (!s31_worker_mac_reload_desc(cpu, dma, rc, false))
 		return -EIO;
 
 	for (i = 0; i < ARRAY_SIZE(stores); i++) {
@@ -5589,7 +5593,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 			    reload->format[0] != s31_mac_reload_format_baseline[0] ||
 			    reload->format_attempted ||
 			    !s31_worker_mac_reload_guard(rc, reload) ||
-			    !s31_worker_mac_reload_desc(cpu, dma, NULL) ||
+			    !s31_worker_mac_reload_desc(cpu, dma, rc, false) ||
 			    !s31_worker_mac_on_rx_live(rc))
 				return -EIO;
 			reload->format_attempted = true;
@@ -5598,14 +5602,14 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 			reload->format[0] &= ~s31_mac_reload_format_masks[0];
 			writel(reload->format[0], reload->regs[0]);
 			if (!s31_worker_mac_reload_guard(rc, reload) ||
-			    !s31_worker_mac_reload_desc(cpu, dma, NULL) ||
+			    !s31_worker_mac_reload_desc(cpu, dma, rc, false) ||
 			    !s31_worker_mac_on_rx_live(rc))
 				return -EIO;
 			reload->format_verified = true;
 		}
 		*stage = stores[i].stage;
 		if (!s31_worker_mac_reload_guard(rc, reload) ||
-		    !s31_worker_mac_reload_desc(cpu, dma, NULL) ||
+		    !s31_worker_mac_reload_desc(cpu, dma, rc, false) ||
 		    !s31_worker_mac_on_rx_live(rc))
 			return -EIO;
 		dev_info(rc->p->dev, "S31_MAC_RX_RELOAD_STORE attempt=%u addr=%08x value=%08x\n",
@@ -5619,7 +5623,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 		}
 		expected[index] = index == S31_MAC_RELOAD_BASE ? encoding : value;
 		if (!s31_worker_mac_reload_guard(rc, reload) ||
-		    !s31_worker_mac_reload_desc(cpu, dma, NULL))
+		    !s31_worker_mac_reload_desc(cpu, dma, rc, false))
 			return -EIO;
 		reload->verified++;
 	}
@@ -5646,7 +5650,7 @@ static int s31_worker_mac_reload_trial(struct s31_rc_trial *rc, struct s31_mac_r
 		    (index == S31_MAC_RELOAD_CTRL && word != expected[index]))
 			return -EIO;
 	}
-	if (!s31_worker_mac_reload_desc(cpu, dma, NULL) ||
+	if (!s31_worker_mac_reload_desc(cpu, dma, rc, false) ||
 	    !s31_worker_mac_reload_guard(rc, reload))
 		return -EIO;
 	reload->verified++;
@@ -5721,7 +5725,7 @@ static bool s31_worker_mac_rx_enable_checkpoint(struct s31_rc_trial *rc,
 	}
 	if (rc->p->worker_mac_on_tx_isolation && !s31_worker_mac_tx_isolation(rc, reload))
 		return false;
-	if (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+	if (!s31_worker_mac_reload_desc(cpu, dma, rc, true) ||
 	    !s31_worker_mac_reload_guard(rc, reload) ||
 	    !s31_worker_mac_on_rx_live(rc))
 		return false;
@@ -7117,7 +7121,7 @@ static noinline int s31_worker_mac_rx_sniffer(struct s31_rc_trial *rc, u32 *expe
 			 "S31_MAC_RX_SNIFFER_STORE attempt=%u addr=201040e4 from=%08x to=%08x\n",
 			 attempt, old, next);
 		if (!s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF) ||
-		    (install && (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+		    (install && (!s31_worker_mac_reload_desc(cpu, dma, rc, true) ||
 				 !ktime_before(ktime_add_us(ktime_get(),
 							    S31_MAC_RX_WINDOW_US + 1000),
 					       rc->deadline))) ||
@@ -7185,7 +7189,8 @@ static void s31_worker_mac_rx_window_sample(struct s31_mac_rx_window_sample *sam
 	}
 }
 
-static bool s31_worker_mac_rx_window_geometry(const struct s31_mac_rx_window *window)
+static bool s31_worker_mac_rx_window_geometry(const struct s31_mac_rx_window *window,
+					      u32 capacity)
 {
 	unsigned int i;
 
@@ -7198,12 +7203,14 @@ static bool s31_worker_mac_rx_window_geometry(const struct s31_mac_rx_window *wi
 	for (i = 0; i < S31_RX_DMA_DESC_BYTES; i += S31_RX_DMA_DESC_SIZE) {
 		const u8 *before = window->before.desc + i;
 		const u8 *after = window->after[0].desc + i;
+		u32 size = before[0] | ((before[1] & 0x3f) << 8);
 		u32 length = (after[1] >> 6) | (after[2] << 2) |
 			     ((after[3] & 0x0f) << 10);
 
 		/* Size occupies control bits 13:0. Buffer and next must be exact. */
-		if (after[0] != before[0] || ((after[1] ^ before[1]) & 0x3f) ||
-		    length > S31_RX_DMA_BUF_SIZE || memcmp(before + 4, after + 4, 8))
+		if (size != capacity || after[0] != before[0] ||
+		    ((after[1] ^ before[1]) & 0x3f) || length > capacity ||
+		    memcmp(before + 4, after + 4, 8))
 			return false;
 	}
 	return true;
@@ -7307,7 +7314,8 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	    expected[S31_MAC_RELOAD_BASE] != encoding || *ctrl != 0x0005b000 ||
 	    !joint->agc_tracked || (joint->gate & ~S31_RX_AGC_DISABLE) != 0xc3c4bef5 ||
 	    joint->agc != 0x32404ffe || !s31_worker_rc_check(rc) ||
-	    !s31_worker_mac_rx_window_inventory(rc) || !s31_worker_mac_reload_desc(cpu, dma, rc))
+	    !s31_worker_mac_rx_window_inventory(rc) ||
+	    !s31_worker_mac_reload_desc(cpu, dma, rc, true))
 		goto report;
 
 	if (p->worker_mac_on_rx_coex &&
@@ -7341,10 +7349,10 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		goto report;
 	}
 	if (!s31_worker_mac_rx_window_observe(rc, "before") ||
-	    !s31_worker_mac_reload_desc(cpu, dma, rc))
+	    !s31_worker_mac_reload_desc(cpu, dma, rc, true))
 		goto report;
 	s31_worker_mac_rx_window_sample(&window->before, cpu);
-	if (!s31_worker_mac_reload_desc(window->before.desc, dma, rc))
+	if (!s31_worker_mac_reload_desc(window->before.desc, dma, rc, true))
 		goto report;
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_ACTIVE fe=4080ca50 pa=01017e00/00040000 clk1=001be7ff\n");
 
@@ -7356,7 +7364,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	}
 	if (p->worker_mac_on_rx_release) {
 		stage = "fe-release";
-		if (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+		if (!s31_worker_mac_reload_desc(cpu, dma, rc, true) ||
 		    !ktime_before(ktime_add_us(ktime_get(), S31_MAC_RX_WINDOW_US + 1000),
 				  rc->deadline) ||
 		    s31_worker_mac_rx_release(rc, true))
@@ -7379,7 +7387,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	}
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=1 addr=20104080 value=8005b000\n");
 	if ((p->worker_mac_on_rx_release &&
-	     (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+	     (!s31_worker_mac_reload_desc(cpu, dma, rc, true) ||
 	      !s31_worker_mac_rx_window_active(rc, fe) ||
 	      !ktime_before(ktime_add_us(ktime_get(), S31_MAC_RX_WINDOW_US + 1000),
 			    rc->deadline))) ||
@@ -7421,7 +7429,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 		if (!s31_d75_transition(rc, true))
 			goto report;
 		stage = "d75-before-enable";
-		if (!s31_worker_mac_reload_desc(cpu, dma, rc) ||
+		if (!s31_worker_mac_reload_desc(cpu, dma, rc, true) ||
 		    !s31_d75_guard(rc) ||
 		    !s31_d71_window_time(rc, s31_d73_post_rx_ms(rc) +
 					 S31_D72_GATE_EDGE_RESERVE_MS +
@@ -7574,7 +7582,8 @@ downstream_inverse:
 		goto report;
 	s31_worker_mac_rx_window_sample(&window->after[0], cpu);
 	s31_worker_mac_rx_window_sample(&window->after[1], cpu);
-	if (!s31_worker_mac_rx_window_geometry(window) || !s31_worker_mac_rx_window_active(rc, fe))
+	if (!s31_worker_mac_rx_window_geometry(window, p->rx_dma_capacity) ||
+	    !s31_worker_mac_rx_window_active(rc, fe))
 		goto report;
 
 analog_inverse:
@@ -8300,7 +8309,8 @@ static int s31_worker_rx_dma_trial(struct s31_rc_trial *rc, u64 reserve)
 	if (!s31_rx_dma_range(dma, S31_RX_DMA_BYTES) ||
 	    dma_to_phys(dev, dma) != dma ||
 	    dma_to_phys(dev, dma + S31_RX_DMA_BYTES - 1) != dma + S31_RX_DMA_BYTES - 1 ||
-	    !s31_rx_dma_build(cpu, dma, dma + S31_RX_DMA_DESC_BYTES)) {
+	    !s31_rx_dma_build_capacity(cpu, dma, dma + S31_RX_DMA_DESC_BYTES,
+				       rc->p->rx_dma_capacity)) {
 		dev_err(dev, "RX DMA allocation outside identity-mapped pool: %pad\n", &dma);
 		ret = -ERANGE;
 		goto free;
@@ -10699,6 +10709,11 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	/* D88 sampling is unconditional on the complete D78 RX path. */
+	if (of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D78_DT))
+		return -EINVAL;
+
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D78_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D75_DT))
 		return -EINVAL;
@@ -12357,6 +12372,8 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_rx_active = of_property_present(np, S31_RUNTIME_RX_ACTIVE_DT);
 	p->worker_rx_analog = of_property_present(np, S31_RUNTIME_RX_ANALOG_DT);
 	p->worker_rx_dma = of_property_present(np, S31_RUNTIME_RX_DMA_DT);
+	p->rx_dma_capacity = of_property_present(np, S31_RUNTIME_RX_DMA_CAPACITY_DT) ?
+			     S31_RX_DMA_CAPACITY_1700 : S31_RX_DMA_BUF_SIZE;
 	p->worker_mac_rx = of_property_present(np, S31_RUNTIME_MAC_RX_DT);
 	p->worker_mac_policy = of_property_present(np, S31_RUNTIME_MAC_POLICY_DT);
 	p->worker_mac_tx = of_property_present(np, S31_RUNTIME_MAC_TX_DT);
