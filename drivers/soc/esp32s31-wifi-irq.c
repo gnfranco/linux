@@ -83,6 +83,7 @@
 #define S31_RUNTIME_MAC_ON_RX_COEX_DT "esp,phy-mac-on-rx-coex-clock-trial"
 #define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
 #define S31_RUNTIME_RX_DMA_CAPACITY_DT "esp,phy-rx-dma-capacity-1700"
+#define S31_RUNTIME_MAC_RX_FORMAT_D92_DT "esp,phy-mac-rx-format-low-d92"
 #define S31_RUNTIME_MAC_ON_RX_D78_DT "esp,phy-mac-on-rx-brx-observe-d78"
 #define S31_RUNTIME_MAC_ON_RX_D75_DT "esp,phy-mac-on-rx-bb-default-trial"
 #define S31_RUNTIME_MAC_ON_RX_D74_DT "esp,phy-mac-on-rx-mpdu-observe-trial"
@@ -1178,7 +1179,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_analog;
 	bool worker_mac_on_rx_state, worker_mac_on_rx_reload;
 	bool worker_mac_on_rx_format, worker_mac_on_rx_enable;
-	bool worker_mac_on_rx_window;
+	bool worker_mac_on_rx_window, worker_mac_rx_format_d92;
 	bool worker_mac_on_rx_release;
 	bool worker_mac_on_rx_sniffer;
 	bool worker_mac_on_rx_coex, mac_rx_coex_on;
@@ -5454,6 +5455,8 @@ struct s31_mac_reload {
 	u32 format[ARRAY_SIZE(s31_mac_reload_format_addresses)];
 	unsigned int claimed, attempted, verified, polls;
 	bool format_attempted, format_verified, complete;
+	bool d92_set_attempted, d92_set_verified;
+	bool d92_restore_attempted, d92_restore_verified;
 	const char *enable_stage;
 	unsigned int enable_attempted, enable_verified, enable_checkpoints;
 	void __iomem *tx_regs[ARRAY_SIZE(s31_mac_tx_isolation_addresses)];
@@ -7150,6 +7153,62 @@ static noinline int s31_worker_mac_rx_sniffer(struct s31_rc_trial *rc, u32 *expe
 	return 0;
 }
 
+/*
+ * D92: isolate hal_init's low-byte 0 -> 1 update. The receiving
+ * reference also sets bit 27; that separate change is not admitted.
+ * The legacy CSI, TX inventory, descriptor geometry and CTRL are fixed.
+ */
+static noinline bool s31_d92_format_edge(struct s31_rc_trial *rc,
+					 struct s31_mac_reload *reload,
+					 const u8 *cpu, dma_addr_t dma, bool set)
+{
+	u32 old = set ? 0x00280100 : 0x00280101;
+	u32 next = old ^ BIT(0);
+	bool *attempted = set ? &reload->d92_set_attempted :
+			       &reload->d92_restore_attempted;
+	bool *verified = set ? &reload->d92_set_verified :
+			      &reload->d92_restore_verified;
+	u32 word;
+
+	if (!rc->p->worker_mac_rx_format_d92 ||
+	    rc->p->rx_dma_capacity != S31_RX_DMA_CAPACITY_1700 ||
+	    rc->rx_window != reload || *attempted ||
+	    (!set && !reload->d92_set_verified) ||
+	    rc->joint->expected[S31_MAC_RELOAD_CTRL] != 0x0005b000 ||
+	    reload->format[1] != old ||
+	    !ktime_before(ktime_get(), rc->deadline) ||
+	    !s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF) ||
+	    (set && !s31_worker_mac_reload_desc(cpu, dma, rc, true)) ||
+	    !s31_worker_mac_reload_pair(rc, reload->regs[1], 0x20104098,
+					&word, false, NULL) || word != old)
+		return false;
+
+	dev_info(rc->p->dev, "S31_D92_FORMAT_STORE phase=%s addr=20104098 from=%08x to=%08x\n",
+		 set ? "set" : "restore", old, next);
+	if (!s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF) ||
+	    !ktime_before(ktime_get(), rc->deadline) ||
+	    !s31_worker_mac_on_rx_live(rc))
+		return false;
+
+	*attempted = true;
+	writel(next, reload->regs[1]);
+	if (!s31_worker_mac_reload_pair(rc, reload->regs[1], 0x20104098,
+					&word, false, NULL) || word != next)
+		return false;
+
+	/* Only the verified exact word becomes the inventory expectation. */
+	reload->format[1] = next;
+	if (!s31_worker_mac_rx_window_active(rc, S31_MAC_RX_FE_FORCED_OFF) ||
+	    (set && !s31_worker_mac_reload_desc(cpu, dma, rc, true)) ||
+	    !ktime_before(ktime_get(), rc->deadline))
+		return false;
+
+	*verified = true;
+	dev_info(rc->p->dev, "S31_D92_FORMAT_VERIFIED phase=%s addr=20104098 pair=%08x/%08x\n",
+		 set ? "set" : "restore", word, word);
+	return true;
+}
+
 static bool s31_worker_mac_rx_window_observe(struct s31_rc_trial *rc, const char *phase)
 {
 	static const unsigned int indices[] = {
@@ -7357,6 +7416,11 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	dev_info(p->dev, "S31_MAC_RX_WINDOW_ACTIVE fe=4080ca50 pa=01017e00/00040000 clk1=001be7ff\n");
 
 	dma_wmb();
+	if (p->worker_mac_rx_format_d92) {
+		stage = "d92-format-set";
+		if (!s31_d92_format_edge(rc, reload, cpu, dma, true))
+			goto report;
+	}
 	if (p->worker_mac_on_rx_sniffer) {
 		stage = "sniffer-install";
 		if (s31_worker_mac_rx_sniffer(rc, expected, cpu, dma, saved_policy, true))
@@ -7573,6 +7637,13 @@ downstream_inverse:
 			goto report;
 	}
 
+	if (p->worker_mac_rx_format_d92 && reload->d92_set_verified) {
+		stage = "d92-format-restore";
+		if ((rx_started && !disabled) ||
+		    !s31_d92_format_edge(rc, reload, cpu, dma, false))
+			goto report;
+	}
+
 	if (rc->d75 && !rx_started)
 		goto analog_inverse;
 
@@ -7654,6 +7725,12 @@ report:
 			 (coex_attempted && !coex_restored) ? "fail-stop" : "failed",
 			 coex_attempted, coex_restored);
 	}
+	if (p->worker_mac_rx_format_d92)
+		dev_info(p->dev,
+			 "S31_D92_FORMAT_RESULT set=%u/%u restore=%u/%u expected=%08x\n",
+			 reload->d92_set_attempted, reload->d92_set_verified,
+			 reload->d92_restore_attempted, reload->d92_restore_verified,
+			 reload->format[1]);
 	dev_info(p->dev,
 		 "S31_MAC_RX_WINDOW outcome=%s stage=%s evidence=%s changed_ctrl=%u changed_buffers=%u hold_us=%u elapsed_us=%lld disabled_verified=%u analog_restored=%u pinned=%u\n",
 		 ret ? "failed" : "observed", stage, evidence, changed, buffers,
@@ -10709,6 +10786,11 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	/* D92 changes only the format low byte on the complete D90-C path. */
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_FORMAT_D92_DT) &&
+	    !of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT))
+		return -EINVAL;
+
 	/* D88 sampling is unconditional on the complete D78 RX path. */
 	if (of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_MAC_ON_RX_D78_DT))
@@ -12387,6 +12469,7 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_format = of_property_present(np, S31_RUNTIME_MAC_ON_RX_FORMAT_DT);
 	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
 	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
+	p->worker_mac_rx_format_d92 = of_property_present(np, S31_RUNTIME_MAC_RX_FORMAT_D92_DT);
 	p->worker_mac_on_rx_sniffer = of_property_present(np, S31_RUNTIME_MAC_ON_RX_SNIFFER_DT);
 	p->worker_mac_on_rx_coex = of_property_present(np, S31_RUNTIME_MAC_ON_RX_COEX_DT);
 	p->worker_mac_on_rx_d71 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D71_DT);
