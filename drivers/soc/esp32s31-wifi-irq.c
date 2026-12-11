@@ -84,6 +84,7 @@
 #define S31_RUNTIME_MAC_ON_RX_LP_ROUTE_DT "esp,phy-mac-on-rx-lp-route-snapshot-trial"
 #define S31_RUNTIME_RX_DMA_CAPACITY_DT "esp,phy-rx-dma-capacity-1700"
 #define S31_RUNTIME_MAC_RX_FORMAT_D92_DT "esp,phy-mac-rx-format-low-d92"
+#define S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT "esp,phy-mac-rx-beacon-reload-d93"
 #define S31_RUNTIME_MAC_ON_RX_D78_DT "esp,phy-mac-on-rx-brx-observe-d78"
 #define S31_RUNTIME_MAC_ON_RX_D75_DT "esp,phy-mac-on-rx-bb-default-trial"
 #define S31_RUNTIME_MAC_ON_RX_D74_DT "esp,phy-mac-on-rx-mpdu-observe-trial"
@@ -1180,6 +1181,7 @@ struct s31_prepared_bench {
 	bool worker_mac_on_rx_state, worker_mac_on_rx_reload;
 	bool worker_mac_on_rx_format, worker_mac_on_rx_enable;
 	bool worker_mac_on_rx_window, worker_mac_rx_format_d92;
+	bool worker_mac_rx_beacon_reload_d93;
 	bool worker_mac_on_rx_release;
 	bool worker_mac_on_rx_sniffer;
 	bool worker_mac_on_rx_coex, mac_rx_coex_on;
@@ -4815,6 +4817,8 @@ report:
 	return ret;
 }
 
+/* D91 receiving ELF: hal_mac_set_rxbuf_reload_use_hw_beacon_enable. */
+#define S31_MAC_RX_HW_BEACON_RELOAD	BIT(27)
 #define S31_MAC_RX_ENABLE	BIT(31)
 #define S31_MAC_RX_BASE		0x04
 #define S31_MAC_RX_D51_DMA	0x2f034000
@@ -6276,13 +6280,19 @@ static noinline void s31_rx_timg_capture(struct s31_rc_trial *rc,
 	t->reason = "ok";
 }
 
+static u32 s31_mac_rx_window_active_ctrl(const struct s31_prepared_bench *p)
+{
+	return 0x0005b000 | S31_MAC_RX_ENABLE |
+	       (p->worker_mac_rx_beacon_reload_d93 ? S31_MAC_RX_HW_BEACON_RELOAD : 0);
+}
+
 /* Call only at an existing successful window guard, under the worker mutex. */
 static noinline void s31_rx_phy_capture(struct s31_rc_trial *rc,
 					struct s31_rx_phy_snapshot *sample,
 					enum s31_rx_phy_phase phase, u32 fe)
 {
 	struct s31_prepared_bench *p = rc->p;
-	u32 ctrl = phase == S31_RX_PHY_PRE ? 0x0005b000 : 0x8005b000;
+	u32 ctrl = phase == S31_RX_PHY_PRE ? 0x0005b000 : s31_mac_rx_window_active_ctrl(p);
 	u32 route = p->worker_mac_on_rx_d71 && phase != S31_RX_PHY_PRE ?
 		    S31_LPCON_WIFI_RC_SLOW : 0;
 	u32 gate = S31_LPCON_CLK_BASE |
@@ -6428,7 +6438,7 @@ static bool s31_d74_live(struct s31_rc_trial *rc, u64 generation)
 	return p->runtime->session.lease.live.generation == generation &&
 	       p->worker_mac_on_rx_d73 && p->mac_rx_d73_coex_on &&
 	       p->mac_rx_wifipwr_on && !p->d73_uncertain &&
-	       rc->joint->expected[S31_MAC_RELOAD_CTRL] == 0x8005b000 &&
+	       rc->joint->expected[S31_MAC_RELOAD_CTRL] == s31_mac_rx_window_active_ctrl(p) &&
 	       s31_d71_read(rc, &pair, S31_MAC_RX_FE_RELEASED, gate, S31_GATE_TRACKED) &&
 	       pair.words[0].route == S31_LPCON_WIFI_RC_SLOW && pair.words[0].force == 4;
 }
@@ -6912,7 +6922,7 @@ static noinline bool s31_d75_disable(struct s31_rc_trial *rc, u32 *ctrl)
 		goto out;
 	s31_d75_read_pair(reg, &edge->before);
 	old = edge->before.words[0];
-	if ((!s31_d75_pair_is(&edge->before, 0x8005b000) &&
+	if ((!s31_d75_pair_is(&edge->before, s31_mac_rx_window_active_ctrl(rc->p)) &&
 	     !s31_d75_pair_is(&edge->before, 0x0005b000)) ||
 	    (d75->enabled.at && !s31_d75_pair_is(&d75->enabled, old)))
 		goto out;
@@ -7336,6 +7346,7 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 	struct s31_mac_on_rx *joint = rc->joint;
 	void __iomem *gate = p->b->rx_agc + S31_RX_AGC_GATE;
 	u32 *ctrl = &expected[S31_MAC_RELOAD_CTRL];
+	u32 active_ctrl = s31_mac_rx_window_active_ctrl(p);
 	ktime_t combined = rc->deadline, start, disable_verified = 0, fe_released = 0;
 	ktime_t fe_inverse = 0;
 	const char *stage = "entry";
@@ -7449,7 +7460,8 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 			goto report;
 		stage = "before-enable";
 	}
-	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=1 addr=20104080 value=8005b000\n");
+	dev_info(p->dev, "S31_MAC_RX_WINDOW_STORE attempt=1 addr=20104080 value=%08x\n",
+		 active_ctrl);
 	if ((p->worker_mac_on_rx_release &&
 	     (!s31_worker_mac_reload_desc(cpu, dma, rc, true) ||
 	      !s31_worker_mac_rx_window_active(rc, fe) ||
@@ -7501,8 +7513,8 @@ static noinline int s31_worker_mac_rx_window_trial(struct s31_rc_trial *rc,
 			goto report;
 		d75->enable_store = ktime_get();
 	}
-	writel(0x8005b000, joint->regs[S31_MAC_RELOAD_CTRL]);
-	*ctrl = 0x8005b000;
+	writel(active_ctrl, joint->regs[S31_MAC_RELOAD_CTRL]);
+	*ctrl = active_ctrl;
 	start = ktime_get();
 	rx_started = true;
 	stage = "after-enable";
@@ -10786,6 +10798,12 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	/* D93 isolates CTRL bit 27 on the complete D90-C path. */
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT) &&
+	    (!of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_FORMAT_D92_DT)))
+		return -EINVAL;
+
 	/* D92 changes only the format low byte on the complete D90-C path. */
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_FORMAT_D92_DT) &&
 	    !of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT))
@@ -12470,6 +12488,8 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
 	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
 	p->worker_mac_rx_format_d92 = of_property_present(np, S31_RUNTIME_MAC_RX_FORMAT_D92_DT);
+	p->worker_mac_rx_beacon_reload_d93 =
+		of_property_present(np, S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT);
 	p->worker_mac_on_rx_sniffer = of_property_present(np, S31_RUNTIME_MAC_ON_RX_SNIFFER_DT);
 	p->worker_mac_on_rx_coex = of_property_present(np, S31_RUNTIME_MAC_ON_RX_COEX_DT);
 	p->worker_mac_on_rx_d71 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D71_DT);
