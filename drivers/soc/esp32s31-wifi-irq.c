@@ -85,6 +85,7 @@
 #define S31_RUNTIME_RX_DMA_CAPACITY_DT "esp,phy-rx-dma-capacity-1700"
 #define S31_RUNTIME_MAC_RX_FORMAT_D92_DT "esp,phy-mac-rx-format-low-d92"
 #define S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT "esp,phy-mac-rx-beacon-reload-d93"
+#define S31_RUNTIME_MAC_RX_COMBINED_D94_DT "esp,phy-mac-rx-format-reload-d94"
 #define S31_RUNTIME_MAC_ON_RX_D78_DT "esp,phy-mac-on-rx-brx-observe-d78"
 #define S31_RUNTIME_MAC_ON_RX_D75_DT "esp,phy-mac-on-rx-bb-default-trial"
 #define S31_RUNTIME_MAC_ON_RX_D74_DT "esp,phy-mac-on-rx-mpdu-observe-trial"
@@ -10798,6 +10799,13 @@ static int s31_check_profile(struct device *dev, struct device *claims)
 	bool bias_vendor = of_property_present(dev->of_node, S31_RUNTIME_BIAS_VENDOR_DT);
 	bool rf_pwr = of_property_present(dev->of_node, S31_RUNTIME_RF_PWR_DT);
 
+	/* D94-B combines the two qualified RX edges, never implicitly. */
+	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_COMBINED_D94_DT) &&
+	    (!of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_FORMAT_D92_DT) ||
+	     of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT)))
+		return -EINVAL;
+
 	/* D93 isolates CTRL bit 27 on the complete D90-C path. */
 	if (of_property_present(dev->of_node, S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT) &&
 	    (!of_property_present(dev->of_node, S31_RUNTIME_RX_DMA_CAPACITY_DT) ||
@@ -12487,9 +12495,11 @@ static int s31_worker_register(struct device *claims, struct device_node *np)
 	p->worker_mac_on_rx_format = of_property_present(np, S31_RUNTIME_MAC_ON_RX_FORMAT_DT);
 	p->worker_mac_on_rx_enable = of_property_present(np, S31_RUNTIME_MAC_ON_RX_ENABLE_DT);
 	p->worker_mac_on_rx_window = of_property_present(np, S31_RUNTIME_MAC_ON_RX_WINDOW_DT);
-	p->worker_mac_rx_format_d92 = of_property_present(np, S31_RUNTIME_MAC_RX_FORMAT_D92_DT);
+	p->worker_mac_rx_format_d92 = of_property_present(np, S31_RUNTIME_MAC_RX_FORMAT_D92_DT) ||
+				      of_property_present(np, S31_RUNTIME_MAC_RX_COMBINED_D94_DT);
 	p->worker_mac_rx_beacon_reload_d93 =
-		of_property_present(np, S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT);
+		of_property_present(np, S31_RUNTIME_MAC_RX_BEACON_RELOAD_D93_DT) ||
+		of_property_present(np, S31_RUNTIME_MAC_RX_COMBINED_D94_DT);
 	p->worker_mac_on_rx_sniffer = of_property_present(np, S31_RUNTIME_MAC_ON_RX_SNIFFER_DT);
 	p->worker_mac_on_rx_coex = of_property_present(np, S31_RUNTIME_MAC_ON_RX_COEX_DT);
 	p->worker_mac_on_rx_d71 = of_property_present(np, S31_RUNTIME_MAC_ON_RX_D71_DT);
